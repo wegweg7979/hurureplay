@@ -1,0 +1,74 @@
+#!/bin/bash
+# Creates the COPR project for hurureplay (if it is not there) and builds v0.1.0
+# from a source RPM made from the GitHub tag.
+#
+# A source RPM rather than an SCM package on purpose: an SCM build needs
+# rpm/*.spec.sources to match the committish, and that file can only describe a
+# tag that already exists — so the tag and the hash can never live in the same
+# commit. The srpm carries the real tarball, which sidesteps the whole question.
+#
+# rpm-build is not installed on an atomic host (and layering it there is not an
+# option), so when rpmbuild is missing the srpm is built in a fedora:45 container.
+#
+#   bin/copr-setup --srpm-only     build the srpm and stop (no COPR, no token)
+#
+# Needs an authenticated copr-cli (~/.config/copr) for the upload — the token
+# stays the owner's.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PROJECT="${COPR_PROJECT:-hurureplay}"
+CHROOT="${COPR_CHROOT:-fedora-45-x86_64}"
+SPEC="$ROOT/rpm/hurureplay.spec"
+VERSION="$(sed -n 's/^Version:[[:space:]]*//p' "$SPEC" | head -1)"
+DESCRIPTION="Tells you when the hurunagus image's config payload needs replaying after a rebase"
+SRPM_ONLY=0
+[[ ${1:-} == --srpm-only ]] && SRPM_ONLY=1
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+TARBALL="hurureplay-$VERSION.tar.gz"
+echo ":: fetching $TARBALL"
+curl -sSfL "https://github.com/wegweg7979/hurureplay/archive/refs/tags/v$VERSION/$TARBALL" \
+    -o "$TMP/$TARBALL"
+
+SOURCES="$TMP/sources"
+mkdir -p "$SOURCES"
+cp "$SPEC" "$SOURCES/"
+cp "$TMP/$TARBALL" "$SOURCES/"
+
+if command -v rpmbuild >/dev/null 2>&1; then
+    rpmbuild -bs "$SPEC" --define "_sourcedir $SOURCES" --define "_srcrpmdir $TMP" \
+        --define "_builddir $TMP/build" --define "_topdir $TMP/build" >/dev/null
+else
+    echo ":: rpmbuild is not installed here; building the srpm in a fedora:45 container"
+    podman run --rm -v "$SOURCES":/sources:z -v "$TMP":/out:z fedora:45 bash -c \
+        'dnf -y install rpm-build >/dev/null 2>&1 &&
+         rpmbuild -bs /sources/hurureplay.spec --define "_sourcedir /sources" \
+             --define "_srcrpmdir /out" --define "_builddir /tmp/b" --define "_topdir /tmp/b" >/dev/null'
+fi
+
+SRPM="$(ls "$TMP"/hurureplay-*.src.rpm | head -1)"
+echo ":: built $SRPM"
+cp "$SRPM" "$ROOT/output/" 2>/dev/null || { mkdir -p "$ROOT/output"; cp "$SRPM" "$ROOT/output/"; }
+
+if ((SRPM_ONLY)); then
+    exit 0
+fi
+
+command -v copr-cli >/dev/null || { echo "copr-cli not installed (pip: copr-cli)" >&2; exit 1; }
+
+echo ":: checking that $PROJECT exists"
+if ! copr-cli list --name "$PROJECT" >/dev/null 2>&1; then
+    copr-cli create "$PROJECT" \
+        --chroot "$CHROOT" \
+        --description "$DESCRIPTION" \
+        --instructions "sudo dnf copr enable wegweg7979/$PROJECT && sudo dnf install $PROJECT" \
+        --homepage "https://github.com/wegweg7979/hurureplay" \
+        --contact "wegweg7979@users.noreply.github.com"
+fi
+
+copr-cli build "$PROJECT" "$SRPM"
+echo
+echo "watch: https://copr.fedorainfracloud.org/coprs/wegweg7979/$PROJECT/builds/"
