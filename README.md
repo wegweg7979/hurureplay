@@ -101,12 +101,24 @@ ExecStart=/usr/bin/hurureplay --check
 
 ## Install
 
-Not published yet. Build from source:
+```sh
+sudo dnf copr enable wegweg7979/hurureplay
+sudo dnf install hurureplay
+```
+
+That installs the binary, the launcher entry, the icon and the `/etc/xdg/autostart`
+check, so a machine gets the after-rebase prompt with the package.
+
+From source — `bin/build`, then `install -D -m 0755 build/hurureplay ~/.local/bin/`:
 
 ```sh
 bin/build          # cmake + make, lands in build/hurureplay
 bin/test           # offscreen Qt Test run of the parsers
 ```
+
+A user install needs the autostart entry's `Exec=` pointed at that path; on this
+machine it is `~/.config/autostart/hurureplay.desktop` with
+`Exec=/var/home/dan/.local/bin/hurureplay --autostart`.
 
 Packaging follows the other huru apps: `rpm/hurureplay.spec` builds from the
 GitHub tag, and `pkgbuild/` holds the launcher entry, the autostart entry and the
