@@ -12,7 +12,7 @@
 %global debug_package %{nil}
 
 Name:           hurureplay
-Version:        0.1.1
+Version:        0.1.2
 Release:        1%{?dist}
 Summary:        Tells you when the image's config payload needs replaying
 
@@ -81,6 +81,8 @@ desktop-file-validate %{buildroot}%{_sysconfdir}/xdg/autostart/hurureplay.deskto
 %config(noreplace) %{_sysconfdir}/xdg/autostart/hurureplay.desktop
 
 %changelog
+* Thu Dec 03 2026 wegweg7979 <diode-crumb-0h@icloud.com> - 0.1.2-1
+- The binary reads its version from the spec, so `--version` and the package can no longer disagree (0.1.1 shipped a binary that still said 0.1.0).
 * Thu Dec 03 2026 wegweg7979 <diode-crumb-0h@icloud.com> - 0.1.1-1
 - The test binary is headless by ctest property (QT_QPA_PLATFORM=offscreen), not by
   whoever runs it. Without that, %check aborted in mock where no platform plugin

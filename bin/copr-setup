@@ -60,7 +60,7 @@ fi
 command -v copr-cli >/dev/null || { echo "copr-cli not installed (pip: copr-cli)" >&2; exit 1; }
 
 echo ":: checking that $PROJECT exists"
-if ! copr-cli list --name "$PROJECT" >/dev/null 2>&1; then
+if ! copr-cli get "$PROJECT" >/dev/null 2>&1; then
     copr-cli create "$PROJECT" \
         --chroot "$CHROOT" \
         --description "$DESCRIPTION" \

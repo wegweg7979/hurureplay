@@ -210,7 +210,7 @@ int main(int argc, char *argv[])
     }
     if (options.version) {
         QCoreApplication app(argc, argv);
-        QTextStream(stdout) << "hurureplay 0.1.0\n";
+        QTextStream(stdout) << "hurureplay " << HURUREPLAY_VERSION << "\n";
         return 0;
     }
     // --check and --json are the scriptable pair: exit 1 means "run the replay",
@@ -244,7 +244,7 @@ int main(int argc, char *argv[])
 
     QGuiApplication app(argc, argv);
     QGuiApplication::setApplicationName(QStringLiteral("hurureplay"));
-    QGuiApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QGuiApplication::setApplicationVersion(QStringLiteral(HURUREPLAY_VERSION));
     // Matches the .desktop file and the icon the launcher looks up.
     app.setDesktopFileName(QStringLiteral("hurureplay"));
 

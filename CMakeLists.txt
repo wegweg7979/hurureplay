@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.21)
 project(hurureplay LANGUAGES CXX)
 
+# The version lives in the spec, and the binary reads it from there: two places
+# would drift, and the published 0.1.1 reported 0.1.0 because they did.
+file(STRINGS "${CMAKE_SOURCE_DIR}/rpm/hurureplay.spec" hurureplay_spec_version REGEX "^Version:")
+string(REGEX REPLACE "^Version:[ \t]+" "" HURUREPLAY_VERSION "${hurureplay_spec_version}")
+# (applied to the executable below, where the target exists)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -24,6 +30,7 @@ target_compile_options(hurureplay_core PUBLIC -Wall -Wextra)
 
 qt_add_executable(hurureplay src/main.cpp)
 target_link_libraries(hurureplay PRIVATE hurureplay_core)
+target_compile_definitions(hurureplay PRIVATE HURUREPLAY_VERSION="${HURUREPLAY_VERSION}")
 
 set(hurureplay_qml_files
   Main.qml
