@@ -65,8 +65,7 @@ if ! copr-cli list --name "$PROJECT" >/dev/null 2>&1; then
         --chroot "$CHROOT" \
         --description "$DESCRIPTION" \
         --instructions "sudo dnf copr enable wegweg7979/$PROJECT && sudo dnf install $PROJECT" \
-        --homepage "https://github.com/wegweg7979/hurureplay" \
-        --contact "wegweg7979@users.noreply.github.com"
+        --enable-net on
 fi
 
 copr-cli build "$PROJECT" "$SRPM"

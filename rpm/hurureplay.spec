@@ -12,7 +12,7 @@
 %global debug_package %{nil}
 
 Name:           hurureplay
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Tells you when the image's config payload needs replaying
 
@@ -81,7 +81,12 @@ desktop-file-validate %{buildroot}%{_sysconfdir}/xdg/autostart/hurureplay.deskto
 %config(noreplace) %{_sysconfdir}/xdg/autostart/hurureplay.desktop
 
 %changelog
-* Thu Dec 03 2026 wegweg7979 <diode-crumble-0h@icloud.com> - 0.1.0-1
+* Thu Dec 03 2026 wegweg7979 <diode-crumb-0h@icloud.com> - 0.1.1-1
+- The test binary is headless by ctest property (QT_QPA_PLATFORM=offscreen), not by
+  whoever runs it. Without that, %check aborted in mock where no platform plugin
+  exists, and the first COPR build failed at the last step for a reason that had
+  nothing to do with the code.
+* Thu Dec 03 2026 wegweg7979 <diode-crumb-0h@icloud.com> - 0.1.0-1
 - First release: the payload comparison runs the image's own --plan, so the
   verdict is what a replay would really do rather than a guess from timestamps.
 - The window carries --no-theme and --no-reload, lists the files that would be
