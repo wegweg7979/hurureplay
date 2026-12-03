@@ -322,13 +322,25 @@ ApplicationWindow {
                 }
             }
 
-            // Side column: what the replay would switch off, and what it did last
-            ColumnLayout {
+            // Side column: what the replay would switch off, and what it did last.
+            // A Flickable, not a bare column: the cards are tall, and a column that
+            // refuses to shrink pushes the footer off the bottom of a short window.
+            Flickable {
+                id: sideScroll
                 Layout.fillHeight: true
                 Layout.preferredWidth: 320
                 Layout.minimumWidth: 260
                 Layout.maximumWidth: 340
-                spacing: 12
+                clip: true
+                contentWidth: width
+                contentHeight: sideColumn.implicitHeight
+                flickableDirection: Flickable.VerticalFlick
+                ScrollBar.vertical: ScrollBar { }
+
+                ColumnLayout {
+                    id: sideColumn
+                    width: sideScroll.width - 10
+                    spacing: 12
 
                 Rectangle {
                     Layout.fillWidth: true
@@ -474,7 +486,7 @@ ApplicationWindow {
                     }
                 }
 
-                Item { Layout.fillHeight: true }
+                }
             }
         }
 
@@ -482,7 +494,11 @@ ApplicationWindow {
         Rectangle {
             Layout.fillWidth: true
             visible: window.showLog && (backend.logText !== "" || backend.running)
-            implicitHeight: Math.min(190, logColumn.implicitHeight + 24)
+            // Fixed, not content-sized: the text lives in a Flickable, which
+            // reports no implicit height, so a content-sized card collapsed to
+            // its header and hid the output.
+            Layout.preferredHeight: 190
+            Layout.minimumHeight: 120
             radius: Math.min(8, theme.radius)
             color: theme.darkerBackground
             border.width: 1
