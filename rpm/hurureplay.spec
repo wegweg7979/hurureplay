@@ -12,7 +12,7 @@
 %global debug_package %{nil}
 
 Name:           hurureplay
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Tells you when the image's config payload needs replaying
 
@@ -30,9 +30,14 @@ BuildRequires:  desktop-file-utils
 BuildRequires:  qt6-qtbase-devel
 BuildRequires:  qt6-qtdeclarative-devel
 
-# Runtime: the command it drives, the thing it reads the deployment from, and the
-# Qt modules the window needs. rpm-ostree is not linked, it is executed.
-Requires:       omarchy-hurunagus-configs
+# Runtime: the thing it reads the deployment from, and the Qt modules the window
+# needs. rpm-ostree is not linked, it is executed.
+#
+# The replay command itself is deliberately NOT a Requires: it is image payload,
+# not a package — nothing owns /usr/sbin/omarchy-hurunagus-configs (the image's
+# build.sh writes it) — so a hard requirement would make this package
+# uninstallable on the very image it ships in. A machine without the payload is
+# reported by the app itself: "No Hurunagus payload here", exit 2.
 Requires:       rpm-ostree
 Requires:       qt6-qtbase
 Requires:       qt6-qtdeclarative
@@ -81,6 +86,11 @@ desktop-file-validate %{buildroot}%{_sysconfdir}/xdg/autostart/hurureplay.deskto
 %config(noreplace) %{_sysconfdir}/xdg/autostart/hurureplay.desktop
 
 %changelog
+* Thu Dec 03 2026 wegweg7979 <diode-crumb-0h@icloud.com> - 0.1.3-1
+- Drop the hard Requires on omarchy-hurunagus-configs. The command is image payload
+  written by build.sh, so no package provides it, and an image that installs this
+  RPM from the COPR would have failed dependency resolution at build time. The app
+  already reports a missing payload itself.
 * Thu Dec 03 2026 wegweg7979 <diode-crumb-0h@icloud.com> - 0.1.2-1
 - The binary reads its version from the spec, so `--version` and the package can no longer disagree (0.1.1 shipped a binary that still said 0.1.0).
 * Thu Dec 03 2026 wegweg7979 <diode-crumb-0h@icloud.com> - 0.1.1-1
