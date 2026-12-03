@@ -4,6 +4,10 @@
 
 #include <QtTest>
 
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+
 #include "status.h"
 
 class HurureplayTests : public QObject
@@ -19,6 +23,7 @@ private slots:
     void shellIdsSkipDisabledPlugins();
     void pluginRiskFindsLocalOnlyPlugins();
     void commandTextCarriesOnlyChosenFlags();
+    void backupScanListsPayloadSiblingsOnly();
 };
 
 void HurureplayTests::planCountsAndKeepsOrder()
@@ -171,6 +176,40 @@ void HurureplayTests::commandTextCarriesOnlyChosenFlags()
              QStringLiteral("omarchy-hurunagus-configs --no-theme"));
     QCOMPARE(Status::commandText(true, true),
              QStringLiteral("omarchy-hurunagus-configs --no-theme --no-reload"));
+}
+
+void HurureplayTests::backupScanListsPayloadSiblingsOnly()
+{
+    QTemporaryDir payload;
+    QTemporaryDir home;
+    QVERIFY(payload.isValid() && home.isValid());
+
+    QDir(payload.path()).mkpath(QStringLiteral("a/b"));
+    QFile payloadFile(payload.path() + QStringLiteral("/a/b/file.txt"));
+    QVERIFY(payloadFile.open(QIODevice::WriteOnly));
+    payloadFile.write("same\n");
+    payloadFile.close();
+
+    QDir(home.path()).mkpath(QStringLiteral("a/b"));
+    for (const QString &name : {QStringLiteral("file.txt.pre-hurunagus-1700000000"),
+                                QStringLiteral("file.txt.pre-hurunagus-1799999999"),
+                                QStringLiteral("notabackup.pre-hurunagus-abc")}) {
+        QFile file(home.path() + QStringLiteral("/a/b/") + name);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.close();
+    }
+    // Outside the payload's directories: not this replay's business, and the
+    // reason the scan lists directories instead of walking $HOME.
+    QDir(home.path()).mkpath(QStringLiteral("unrelated/deep/down"));
+    QFile stray(home.path() + QStringLiteral("/unrelated/deep/down/x.pre-hurunagus-1234"));
+    QVERIFY(stray.open(QIODevice::WriteOnly));
+    stray.close();
+
+    const QVariantList backups = Status::scanBackups(payload.path(), home.path());
+    QCOMPARE(backups.size(), 2);
+    QCOMPARE(backups.first().toMap().value(QStringLiteral("stamp")).toString(),
+             QStringLiteral("1799999999"));
+    QCOMPARE(backups.first().toMap().value(QStringLiteral("count")).toInt(), 1);
 }
 
 QTEST_MAIN(HurureplayTests)

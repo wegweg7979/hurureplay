@@ -71,16 +71,22 @@ The binary does not install a trigger of its own; an autostart entry does:
 [Desktop Entry]
 Type=Application
 Name=huru replay (config check)
-Exec=hurureplay --autostart
+Exec=/usr/bin/hurureplay --autostart
 Icon=hurureplay
 Terminal=false
 NoDisplay=true
 ```
 
 Put it in `/etc/xdg/autostart/` (all users, and systemd's xdg-autostart generator
-picks it up — no `enable` step) or `~/.config/autostart/` (one user). It scans on
+picks it up — no `enable` step) or `~/.config/autostart/` (one user). The `Exec=`
+line must be an absolute path to wherever the binary lives
+(`~/.local/bin/hurureplay` for a user install): the generator resolves it against
+its own minimal `PATH` and silently skips an entry it cannot find. It scans on
 login in well under a second and quits silently when everything matches, so an
-image whose payload did not change is not a nag. A rebase requires a reboot, which
+image whose payload did not change is not a nag. The scan itself runs headless —
+the same code as `--check` — and the window is only started (as a detached
+process) once a replay is actually due, so nothing registers a GUI app-id or
+loads QML on a login where everything is fine. A rebase requires a reboot, which
 is the moment it looks.
 
 For an unattended machine, a user timer works too — `--check` exits 1 exactly when

@@ -15,6 +15,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QEventLoop>
+#include <QProcess>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -42,7 +43,6 @@ struct Options {
     bool autoStart = false;
     bool help = false;
     bool version = false;
-    bool window = true;
 };
 
 Options parseOptions(int argc, char *argv[])
@@ -75,10 +75,8 @@ Options parseOptions(int argc, char *argv[])
     }
 
     // A GUI application needs a platform plugin, and with no display
-    // QGuiApplication aborts before main() can print anything -- which would make
-    // the shell modes useless from ssh, cron or a container.
-    options.window = !(options.check || options.json || options.replay || options.help
-                       || options.version);
+    // QGuiApplication aborts before main() can print anything -- which is why
+    // every shell mode below builds a QCoreApplication instead.
     return options;
 }
 
@@ -222,6 +220,28 @@ int main(int argc, char *argv[])
     if (options.replay)
         return runReplayCli(argc, argv, options);
 
+    // Autostart never builds a GUI application on the happy path. The check runs
+    // exactly as `--check` does -- no display, no xdg-desktop-portal app-id
+    // registration, ~0.3 s instead of ~10 s -- and only when a replay is actually
+    // due does it re-exec itself as the window. --shot keeps the GUI path for the
+    // renders in docs/.
+    if (options.autoStart && options.shotPath.isEmpty()) {
+        QCoreApplication app(argc, argv);
+        QCoreApplication::setApplicationName(QStringLiteral("hurureplay"));
+        Status status(options.payloadDir, options.home);
+        scanOnce(status, 8000);
+        if (!status.needsReplay())
+            return 0;
+
+        QStringList arguments;
+        if (!options.payloadDir.isEmpty())
+            arguments << QStringLiteral("--payload-dir") << options.payloadDir;
+        if (!options.home.isEmpty())
+            arguments << QStringLiteral("--home") << options.home;
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), arguments);
+        return 0;
+    }
+
     QGuiApplication app(argc, argv);
     QGuiApplication::setApplicationName(QStringLiteral("hurureplay"));
     QGuiApplication::setApplicationVersion(QStringLiteral("0.1.0"));
@@ -234,7 +254,6 @@ int main(int argc, char *argv[])
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("backend"), &status);
     engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
-    engine.rootContext()->setContextProperty(QStringLiteral("autoStart"), options.autoStart);
     engine.loadFromModule("hurureplay", "Main");
     if (engine.rootObjects().isEmpty())
         return 1;

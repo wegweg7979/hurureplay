@@ -83,6 +83,18 @@ Status::Status(const QString &payloadDir, const QString &home, QObject *parent)
     readState();
 }
 
+// Quitting while a scan or a replay is still running otherwise leaves Qt warning
+// "QProcess: Destroyed while process is still running" and orphans the child.
+Status::~Status()
+{
+    for (QProcess *process : {m_scan, m_replay}) {
+        if (!process)
+            continue;
+        process->kill();
+        process->waitForFinished(1000);
+    }
+}
+
 QString Status::statePath() const
 {
     return m_home + QStringLiteral("/.local/state/hurunagus/replay-helper.json");
@@ -293,37 +305,35 @@ void Status::readThemeConf()
     m_background = theme.second;
 }
 
-void Status::collectBackups()
+QVariantList Status::scanBackups(const QString &payloadDir, const QString &home)
 {
-    m_backups.clear();
-    if (!m_payloadPresent)
-        return;
+    QVariantList backups;
+    if (!QFileInfo(payloadDir).isDir())
+        return backups;
 
-    // Only the trees the payload actually writes into. A walk over $HOME as a
-    // whole stalls on the rclone FUSE mounts (~/GoogleDrive, ~/iCloudDrive).
-    QMap<QString, int> counts;
-    QDirIterator payload(m_payloadDir, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot,
+    // A backup is always the sibling of a payload file: <path>.pre-hurunagus-<ts>.
+    // So the payload's own directories are the only ones that need listing. A
+    // recursive walk of the payload's roots instead cost ten seconds a scan here
+    // -- ~/.local alone is 188 GB -- and a walk of $HOME as a whole also stalls
+    // on the rclone FUSE mounts (~/GoogleDrive, ~/iCloudDrive).
+    QSet<QString> directories;
+    QDirIterator payload(payloadDir, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot,
                          QDirIterator::Subdirectories);
-    QStringList roots;
-    while (payload.hasNext()) {
-        const QString rel = QDir(m_payloadDir).relativeFilePath(payload.next());
-        const QString root = rel.section(QLatin1Char('/'), 0, 0);
-        if (!root.isEmpty() && !roots.contains(root))
-            roots.append(root);
-    }
+    const QDir root(payloadDir);
+    while (payload.hasNext())
+        directories.insert(root.relativeFilePath(payload.next()).section(QLatin1Char('/'), 0, -2));
 
-    for (const QString &root : roots) {
-        const QString path = m_home + QLatin1Char('/') + root;
-        if (!QFileInfo(path).isDir())
-            continue;
-        QDirIterator backups(path, QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot,
-                             QDirIterator::Subdirectories);
-        while (backups.hasNext()) {
-            const QString file = backups.next();
-            const auto match = backupName().match(file);
-            if (!match.hasMatch())
-                continue;
-            counts[match.captured(1)] += 1;
+    QMap<QString, int> counts;
+    for (const QString &relative : directories) {
+        const QString path = relative.isEmpty() ? home : home + QLatin1Char('/') + relative;
+        const QStringList names =
+            QDir(path).entryList({QStringLiteral("*.pre-hurunagus-*")},
+                                 QDir::Files | QDir::Hidden | QDir::System
+                                     | QDir::NoDotAndDotDot);
+        for (const QString &name : names) {
+            const auto match = backupName().match(name);
+            if (match.hasMatch())
+                counts[match.captured(1)] += 1;
         }
     }
 
@@ -337,12 +347,18 @@ void Status::collectBackups()
     std::sort(stamps.begin(), stamps.end(), std::greater<qint64>());
     for (int i = 0; i < stamps.size() && i < 5; ++i) {
         const qint64 stamp = stamps.at(i);
-        m_backups.append(QVariantMap{
+        backups.append(QVariantMap{
             {QStringLiteral("stamp"), QString::number(stamp)},
             {QStringLiteral("when"), formatStamp(stamp)},
             {QStringLiteral("count"), counts.value(QString::number(stamp))},
         });
     }
+    return backups;
+}
+
+void Status::collectBackups()
+{
+    m_backups = m_payloadPresent ? scanBackups(m_payloadDir, m_home) : QVariantList();
 }
 
 void Status::refresh()

@@ -4,6 +4,7 @@
 #include <QPair>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
@@ -81,6 +82,7 @@ public:
     // Both directories are injectable so the tests never touch the real desktop.
     explicit Status(const QString &payloadDir = {}, const QString &home = {},
                     QObject *parent = nullptr);
+    ~Status() override;
 
     bool payloadPresent() const { return m_payloadPresent; }
     bool scanning() const { return m_scanning; }
@@ -137,6 +139,8 @@ public:
                                           const QByteArray &payloadShell,
                                           const QStringList &localPlugins);
     static QString commandText(bool noTheme, bool noReload);
+    // Backup stamps on disk for this payload, newest first, top five.
+    static QVariantList scanBackups(const QString &payloadDir, const QString &home);
     // QML's way in: the flags on the switches, as the command line they become.
     Q_INVOKABLE QString commandTextOf(bool noTheme, bool noReload) const
     {

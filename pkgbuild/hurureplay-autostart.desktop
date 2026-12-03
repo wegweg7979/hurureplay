@@ -2,7 +2,9 @@
 Type=Application
 Name=huru replay (config check)
 Comment=After a rebase, offer to replay the image's config payload into $HOME
-Exec=hurureplay --autostart
+# Absolute, not looked up on PATH: systemd's xdg-autostart generator resolves
+# Exec= against its own minimal PATH and silently skips entries it cannot find.
+Exec=/usr/bin/hurureplay --autostart
 Icon=hurureplay
 Terminal=false
 NoDisplay=true

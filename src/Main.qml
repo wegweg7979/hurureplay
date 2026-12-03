@@ -14,7 +14,7 @@ ApplicationWindow {
     // fights the layout gets the window clipped instead of reported.
     minimumWidth: 720
     minimumHeight: 520
-    visible: !autoStart
+    visible: true
     title: qsTr("huru replay")
     color: theme.background
 
@@ -26,21 +26,6 @@ ApplicationWindow {
     property bool noReload: backend.lastNoReload
     property bool onlyChanges: true
     property bool showLog: true
-
-    // Autostart is the "triggered by a rebase" path: the window stays away unless
-    // the payload really has drifted, so logging in after an image whose payload
-    // is unchanged is silent.
-    Connections {
-        target: backend
-        function onChanged() {
-            if (!autoStart || backend.scanning)
-                return
-            if (backend.needsReplay)
-                window.visible = true
-            else
-                Qt.quit()
-        }
-    }
 
     Component.onCompleted: backend.refresh()
 
