@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=huru replay
+GenericName=Config Payload Replay
+Comment=Check whether the image's config payload still matches your home directory
+Exec=hurureplay
+Icon=hurureplay
+Terminal=false
+Categories=System;
+StartupWMClass=hurureplay
+Keywords=hurunagus;omarchy;config;replay;rebase;

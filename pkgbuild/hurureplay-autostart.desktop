@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=huru replay (config check)
+Comment=After a rebase, offer to replay the image's config payload into $HOME
+Exec=hurureplay --autostart
+Icon=hurureplay
+Terminal=false
+NoDisplay=true
+# Deliberately no OnlyShowIn: this runs on the Hyprland session this image ships,
+# but the check is harmless anywhere -- on a machine without the hurunagus
+# payload it exits immediately.

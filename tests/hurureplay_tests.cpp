@@ -1,0 +1,177 @@
+// Headless tests for the parsers the window's answer depends on: a wrong count
+// here would either nag about a replay that changes nothing or stay quiet when
+// $HOME really has drifted.
+
+#include <QtTest>
+
+#include "status.h"
+
+class HurureplayTests : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void planCountsAndKeepsOrder();
+    void planIgnoresForeignLines();
+    void deploymentsFindBootedAndStaged();
+    void deploymentsTolerateNoise();
+    void themeConfIgnoresComments();
+    void shellIdsSkipDisabledPlugins();
+    void pluginRiskFindsLocalOnlyPlugins();
+    void commandTextCarriesOnlyChosenFlags();
+};
+
+void HurureplayTests::planCountsAndKeepsOrder()
+{
+    const QString text =
+        "identical\t.config/foot/foot.ini\n"
+        "backup\t.config/omarchy/shell.json\n"
+        "create\t.config/omarchy/plugins/huru.calendar/manifest.json\n"
+        "identical\t.local/bin/omarchy-hurunagus-rebase\n";
+
+    int created = -1;
+    int backedUp = -1;
+    int identical = -1;
+    const QVector<Status::PlanLine> lines = Status::parsePlan(text, &created, &backedUp, &identical);
+
+    QCOMPARE(lines.size(), 4);
+    QCOMPARE(created, 1);
+    QCOMPARE(backedUp, 1);
+    QCOMPARE(identical, 2);
+    QCOMPARE(lines.at(1).path, QStringLiteral(".config/omarchy/shell.json"));
+    QCOMPARE(lines.at(1).action, QStringLiteral("backup"));
+}
+
+void HurureplayTests::planIgnoresForeignLines()
+{
+    // The summary the command prints goes to stderr, but --plan can also carry a
+    // warning line on stdout; neither may be counted as a payload file.
+    const QString text =
+        "omarchy-hurunagus-configs: refusing suspicious payload path: a..b\n"
+        "identical\t.config/foot/foot.ini\n"
+        "\n";
+
+    int created = 9;
+    int backedUp = 9;
+    int identical = 9;
+    Status::parsePlan(text, &created, &backedUp, &identical);
+
+    QCOMPARE(created, 0);
+    QCOMPARE(backedUp, 0);
+    QCOMPARE(identical, 1);
+}
+
+void HurureplayTests::deploymentsFindBootedAndStaged()
+{
+    const QByteArray json = R"({
+      "deployments": [
+        {
+          "version": "latest.20261205-b00b00b",
+          "checksum": "aaaa1111bbbb2222cccc",
+          "booted": false,
+          "staged": true,
+          "container-image-reference": "ostree-image-signed:docker://ghcr.io/wegweg7979/hurunagus-hyprland:latest"
+        },
+        {
+          "version": "latest.20261203-c5df2e4",
+          "checksum": "ce83b9a77de2f670586d9dbe9e02edaf2ec77f62",
+          "timestamp": 1796266111,
+          "booted": true,
+          "staged": false
+        }
+      ]
+    })";
+
+    const QVector<Status::Deployment> deployments = Status::parseDeployments(json);
+    QCOMPARE(deployments.size(), 2);
+
+    QString booted;
+    QString staged;
+    for (const Status::Deployment &deployment : deployments) {
+        if (deployment.booted) {
+            booted = deployment.version;
+            QVERIFY(!deployment.timestamp.isEmpty());
+        }
+        if (deployment.staged)
+            staged = deployment.version;
+    }
+    QCOMPARE(booted, QStringLiteral("latest.20261203-c5df2e4"));
+    QCOMPARE(staged, QStringLiteral("latest.20261205-b00b00b"));
+}
+
+void HurureplayTests::deploymentsTolerateNoise()
+{
+    QVERIFY(Status::parseDeployments("not json").isEmpty());
+    QVERIFY(Status::parseDeployments("{}").isEmpty());
+    QVERIFY(Status::parseDeployments(R"({"deployments": []})").isEmpty());
+}
+
+void HurureplayTests::themeConfIgnoresComments()
+{
+    const QPair<QString, QString> theme = Status::parseThemeConf(
+        "# Read by omarchy-hurunagus-configs.\n"
+        "# BACKGROUND is commented out below\n"
+        "THEME=\"tokyo-night\"\n"
+        "BACKGROUND=\"tokyo-night/henge.png\"\n");
+
+    QCOMPARE(theme.first, QStringLiteral("tokyo-night"));
+    QCOMPARE(theme.second, QStringLiteral("tokyo-night/henge.png"));
+}
+
+void HurureplayTests::shellIdsSkipDisabledPlugins()
+{
+    const QByteArray json = R"({
+      "bar": { "layout": {
+        "left": [ { "id": "omarchy.menu" }, { "id": "huru.workspaces" } ],
+        "right": [ { "id": "thord.powerprofile" } ]
+      } },
+      "plugins": [ { "id": "huru.fleet" }, { "id": "dan.weatherboard" } ],
+      "disabledPlugins": [ "omarchy.agents" ]
+    })";
+
+    const QStringList ids = Status::shellIds(json);
+    QVERIFY(ids.contains(QStringLiteral("huru.workspaces")));
+    QVERIFY(ids.contains(QStringLiteral("huru.fleet")));
+    QVERIFY(ids.contains(QStringLiteral("dan.weatherboard")));
+    QVERIFY(!ids.contains(QStringLiteral("omarchy.agents")));
+}
+
+void HurureplayTests::pluginRiskFindsLocalOnlyPlugins()
+{
+    const QByteArray userShell = R"({
+      "bar": { "layout": {
+        "right": [ { "id": "huru.omacontrol" }, { "id": "thord.powerprofile" } ]
+      } },
+      "plugins": [ { "id": "huru.fleet" }, { "id": "akshar.radio-atlas" } ]
+    })";
+    const QByteArray payloadShell = R"({
+      "bar": { "layout": {
+        "right": [ { "id": "huru.omacontrol" }, { "id": "thord.powerprofile" } ]
+      } },
+      "plugins": [ { "id": "huru.fleet" } ]
+    })";
+    const QStringList local{QStringLiteral("huru.omacontrol"), QStringLiteral("huru.fleet"),
+                            QStringLiteral("akshar.radio-atlas")};
+
+    const QVariantList risky = Status::computePluginRisk(userShell, payloadShell, local);
+    QCOMPARE(risky.size(), 1);
+    QCOMPARE(risky.first().toMap().value(QStringLiteral("id")).toString(),
+             QStringLiteral("akshar.radio-atlas"));
+
+    // An id the machine does not have on disk is not a plugin this replay could
+    // switch off -- it is just a stale reference, and flagging it would be noise.
+    const QVariantList none = Status::computePluginRisk(userShell, payloadShell, {});
+    QVERIFY(none.isEmpty());
+}
+
+void HurureplayTests::commandTextCarriesOnlyChosenFlags()
+{
+    QCOMPARE(Status::commandText(false, false), QStringLiteral("omarchy-hurunagus-configs"));
+    QCOMPARE(Status::commandText(true, false),
+             QStringLiteral("omarchy-hurunagus-configs --no-theme"));
+    QCOMPARE(Status::commandText(true, true),
+             QStringLiteral("omarchy-hurunagus-configs --no-theme --no-reload"));
+}
+
+QTEST_MAIN(HurureplayTests)
+#include "hurureplay_tests.moc"
