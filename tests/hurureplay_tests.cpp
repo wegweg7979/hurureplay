@@ -9,6 +9,7 @@
 #include <QTemporaryDir>
 
 #include "status.h"
+#include "welcome.h"
 
 class HurureplayTests : public QObject
 {
@@ -23,6 +24,14 @@ private slots:
     void shellIdsSkipDisabledPlugins();
     void pluginRiskFindsLocalOnlyPlugins();
     void commandTextCarriesOnlyChosenFlags();
+
+    // Welcome: the flatpak list and the package delta are the only two pieces of
+    // the new sections that can be wrong in a way a person cannot see.
+    void flatpakListParsesIdsAndComments();
+    void flatpakListSkipsBlankAndCommentLines();
+    void flatpakListKeepsIdsWithDots();
+    void dbDiffSectionsAndUpgrades();
+    void dbDiffToleratesNoise();
     void backupScanListsPayloadSiblingsOnly();
 };
 
@@ -210,6 +219,66 @@ void HurureplayTests::backupScanListsPayloadSiblingsOnly()
     QCOMPARE(backups.first().toMap().value(QStringLiteral("stamp")).toString(),
              QStringLiteral("1799999999"));
     QCOMPARE(backups.first().toMap().value(QStringLiteral("count")).toInt(), 1);
+}
+
+
+void HurureplayTests::flatpakListParsesIdsAndComments()
+{
+    const auto rows = Welcome::parseFlatpakList(
+        QStringLiteral("org.gnome.Loupe  # Image viewer\ncom.obsproject.Studio\n"));
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("id")).toString(),
+             QStringLiteral("org.gnome.Loupe"));
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("summary")).toString(),
+             QStringLiteral("Image viewer"));
+    QCOMPARE(rows.at(1).toMap().value(QStringLiteral("summary")).toString(), QString());
+    // Nothing is installed until flatpak says so, whatever the list claims.
+    QVERIFY(!rows.at(0).toMap().value(QStringLiteral("installed")).toBool());
+}
+
+void HurureplayTests::flatpakListSkipsBlankAndCommentLines()
+{
+    const auto rows = Welcome::parseFlatpakList(
+        QStringLiteral("\n   \n# a whole-line comment\n   # indented comment\n\norg.gnome.Papers\n"));
+    QCOMPARE(rows.size(), 1);
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("id")).toString(),
+             QStringLiteral("org.gnome.Papers"));
+}
+
+void HurureplayTests::flatpakListKeepsIdsWithDots()
+{
+    // section('.',-1) is the display name: it must not eat the id itself.
+    const auto rows = Welcome::parseFlatpakList(QStringLiteral("io.github.kolunmi.Bazaar\n"));
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("id")).toString(),
+             QStringLiteral("io.github.kolunmi.Bazaar"));
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("Bazaar"));
+}
+
+void HurureplayTests::dbDiffSectionsAndUpgrades()
+{
+    const auto rows = Welcome::parseDbDiff(QStringLiteral(
+        "Removed:\n  firefox-1:141.0-1.fc45.x86_64\n  firefox-langpacks-141.0-1.fc45.noarch\n"
+        "Added:\n  hyprland-guiutils-0.6.0-1.fc45.x86_64\n"
+        "Upgraded:\n  kernel-cachyos 7.3.7-1 -> 7.3.8-1\n"));
+    QCOMPARE(rows.size(), 4);
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("section")).toString(), QStringLiteral("removed"));
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("firefox"));
+    QCOMPARE(rows.at(2).toMap().value(QStringLiteral("section")).toString(), QStringLiteral("added"));
+    QCOMPARE(rows.at(2).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("hyprland-guiutils"));
+    QCOMPARE(rows.at(3).toMap().value(QStringLiteral("section")).toString(), QStringLiteral("upgraded"));
+    QCOMPARE(rows.at(3).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("kernel-cachyos"));
+    QCOMPARE(rows.at(3).toMap().value(QStringLiteral("detail")).toString(),
+             QStringLiteral("7.3.7-1 -> 7.3.8-1"));
+}
+
+void HurureplayTests::dbDiffToleratesNoise()
+{
+    // Empty output (single deployment) and stray text far from any header.
+    QCOMPARE(Welcome::parseDbDiff(QString()).size(), 0);
+    QCOMPARE(Welcome::parseDbDiff(QStringLiteral("some warning line\n")).size(), 0);
 }
 
 QTEST_MAIN(HurureplayTests)

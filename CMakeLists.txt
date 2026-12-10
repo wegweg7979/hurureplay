@@ -36,7 +36,9 @@ set(hurureplay_qml_files
   Main.qml
   PayloadRow.qml
   FlagRow.qml
-  ActionButton.qml)
+  ActionButton.qml
+  FlatpaksPage.qml
+  WhatsNewPage.qml)
 set(hurureplay_qml_sources "")
 foreach(qml IN LISTS hurureplay_qml_files)
   set_source_files_properties(src/${qml} PROPERTIES QT_RESOURCE_ALIAS ${qml})

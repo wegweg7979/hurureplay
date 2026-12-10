@@ -25,8 +25,12 @@
 #include <QQuickWindow>
 #include <QTextStream>
 #include <QTimer>
+#include <QDir>
+#include <QStandardPaths>
+#include <QFile>
 
 #include "status.h"
+#include "welcome.h"
 #include "theme.h"
 
 namespace {
@@ -35,6 +39,9 @@ struct Options {
     QString payloadDir;
     QString home;
     QString shotPath;
+    int tab = 0;
+    QString welcomeDir;
+    bool markOffer = false;
     bool check = false;
     bool json = false;
     bool replay = false;
@@ -66,6 +73,12 @@ Options parseOptions(int argc, char *argv[])
             options.help = true;
         else if (argument == QLatin1String("--version"))
             options.version = true;
+        else if (argument == QLatin1String("--mark-offer-on-exit"))
+            options.markOffer = true;
+        else if (argument == QLatin1String("--welcome-dir") && i + 1 < argc)
+            options.welcomeDir = QString::fromLocal8Bit(argv[++i]);
+        else if (argument == QLatin1String("--tab") && i + 1 < argc)
+            options.tab = QString::fromLocal8Bit(argv[++i]).toInt();
         else if (argument == QLatin1String("--shot") && i + 1 < argc)
             options.shotPath = QString::fromLocal8Bit(argv[++i]);
         else if (argument == QLatin1String("--payload-dir") && i + 1 < argc)
@@ -97,6 +110,9 @@ void printHelp()
            "  --payload-dir DIR payload instead of /usr/share/hurunagus/config (testing)\n"
            "  --home DIR        $HOME instead of the real one (testing)\n"
            "  --shot FILE       render the window offscreen to FILE and exit (dev aid)\n"
+           "  --tab N           open on section N: 0 replay, 1 flatpaks, 2 what's new\n"
+           "  --welcome-dir DIR flatpaks.list + changelog.md instead of /usr/share/hurunagus\n"
+           "  --mark-offer-on-exit  remember that the flatpak offer was seen (autostart)\n"
            "  --help, --version\n";
     out.flush();
 }
@@ -230,14 +246,33 @@ int main(int argc, char *argv[])
         QCoreApplication::setApplicationName(QStringLiteral("hurureplay"));
         Status status(options.payloadDir, options.home);
         scanOnce(status, 8000);
-        if (!status.needsReplay())
+
+        // Two reasons to show up at login, and nothing else: $HOME has drifted
+        // from the image, or this box has never been offered the image's flatpak
+        // list. The second is remembered with a marker so it is an offer once,
+        // not a window every morning.
+        Welcome welcome(options.welcomeDir);
+        welcome.refresh();
+        const QString marker = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                               + QStringLiteral("/flatpak-offer-seen");
+        const bool offerFlatpaks = welcome.candidateCount() > 0 && !QFile::exists(marker);
+        const bool needsReplay = status.needsReplay();
+
+        if (!needsReplay && !offerFlatpaks)
             return 0;
 
         QStringList arguments;
         if (!options.payloadDir.isEmpty())
             arguments << QStringLiteral("--payload-dir") << options.payloadDir;
+        if (!options.welcomeDir.isEmpty())
+            arguments << QStringLiteral("--welcome-dir") << options.welcomeDir;
         if (!options.home.isEmpty())
             arguments << QStringLiteral("--home") << options.home;
+        // A drifted $HOME is the thing that must be seen, so it keeps tab 0; the
+        // flatpak offer opens on its own tab only when nothing else is due.
+        if (!needsReplay && offerFlatpaks)
+            arguments << QStringLiteral("--tab") << QStringLiteral("1");
+        arguments << QStringLiteral("--mark-offer-on-exit");
         QProcess::startDetached(QCoreApplication::applicationFilePath(), arguments);
         return 0;
     }
@@ -250,10 +285,14 @@ int main(int argc, char *argv[])
 
     Theme theme;
     Status status(options.payloadDir, options.home);
+    // The other two sections: the flatpak pick and what changed.
+    Welcome welcome(options.welcomeDir);
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("backend"), &status);
     engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("welcome"), &welcome);
+    engine.rootContext()->setContextProperty(QStringLiteral("initialTab"), options.tab);
     engine.loadFromModule("hurureplay", "Main");
     if (engine.rootObjects().isEmpty())
         return 1;
@@ -269,5 +308,13 @@ int main(int argc, char *argv[])
         });
     }
 
-    return app.exec();
+    const int exitCode = app.exec();
+    if (options.markOffer) {
+        const QDir state(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
+        state.mkpath(QStringLiteral("."));
+        QFile marker(state.filePath(QStringLiteral("flatpak-offer-seen")));
+        if (marker.open(QIODevice::WriteOnly))
+            marker.write(QDateTime::currentDateTimeUtc().toString(Qt::ISODate).toUtf8());
+    }
+    return exitCode;
 }

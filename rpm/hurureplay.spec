@@ -1,5 +1,6 @@
 # hurureplay.spec — says whether the image's config payload still matches $HOME,
-# and can run omarchy-hurunagus-configs for you.
+# runs omarchy-hurunagus-configs for you, offers the image's flatpak list as a
+# pick, and shows what changed between deployments.
 #
 # hurureplay (https://github.com/wegweg7979/hurureplay, MIT) is a plain C++17
 # CMake/Qt6 app, the same shape as hurutube.spec and huruwave.spec in their own
@@ -12,9 +13,9 @@
 %global debug_package %{nil}
 
 Name:           hurureplay
-Version:        0.1.3
+Version:        0.1.4
 Release:        1%{?dist}
-Summary:        Tells you when the image's config payload needs replaying
+Summary:        Config replay, flatpak pick and what changed, for the running image
 
 License:        MIT
 URL:            https://github.com/wegweg7979/hurureplay

@@ -10,6 +10,22 @@ plugin manifests, a theme file. hurureplay answers one question at a glance: **d
 
 One window, keyboard driven, following the Omarchy theme like the other huru apps.
 
+## Sections
+
+The window has three tabs, one job each:
+
+- **Replay** — whether `$HOME` still matches the config payload baked into the
+  running image, and the replay that fixes it (unchanged behaviour).
+- **Flatpaks** — reads `/usr/share/hurunagus/flatpaks.list` from the image and
+  installs only what you tick, `--user`, no polkit prompt. The image used to
+  install that list for you at first boot.
+- **What's new** — the payload's `changelog.md` next to the real package delta of
+  this deployment against the previous one (`rpm-ostree db diff`), so the summary
+  and the machine cannot disagree.
+
+`--autostart` shows the window when a replay is due, or once per box when the
+image's flatpak list has never been offered.
+
 ## How it decides (no timestamps, no guessing)
 
 It runs the image's own tool — `omarchy-hurunagus-configs --plan`, which writes
