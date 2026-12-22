@@ -30,7 +30,7 @@ ApplicationWindow {
     // --tab, for the offscreen renders in docs/ and for jumping straight to a
     // section when a box only needs one of them.
     Component.onCompleted: {
-        tabs.currentIndex = initialTab
+        tabs.currentIndex = Math.max(0, Math.min(2, initialTab))
         backend.refresh()
         welcome.refresh()
     }
@@ -44,7 +44,7 @@ ApplicationWindow {
     Shortcut { sequence: "Escape"; context: Qt.ApplicationShortcut; onActivated: Qt.quit() }
 
     function runReplay() {
-        if (!backend.payloadPresent || backend.running || backend.scanning)
+        if (!backend.payloadPresent || backend.running || backend.scanning || backend.scanFailed)
             return
         backend.replay(window.noTheme, window.noReload)
         window.showLog = true
@@ -159,8 +159,9 @@ ApplicationWindow {
 
                         Text {
                             Layout.fillWidth: true
-                            text: backend.scanning && backend.headline === "" ? qsTr("Reading the payload…")
-                                                                              : backend.headline
+                            // Status itself reports scanning / scan-failed
+                            // headlines, so there is no empty-headline case.
+                            text: backend.headline
                             wrapMode: Text.WordWrap
                             font.family: theme.fontFamily
                             font.pixelSize: 20
@@ -189,7 +190,7 @@ ApplicationWindow {
                                  : backend.needsReplay ? qsTr("Replay now  (R)")
                                  : qsTr("Replay anyway  (R)")
                             primary: true
-                            enabledFlag: backend.payloadPresent && !backend.running && !backend.scanning
+                            enabledFlag: backend.payloadPresent && !backend.running && !backend.scanning && !backend.scanFailed
                             onClicked: window.runReplay()
                             Layout.minimumWidth: 176
                         }
@@ -214,6 +215,7 @@ ApplicationWindow {
                 FlagRow {
                     Layout.fillWidth: true
                     Layout.preferredWidth: 1
+                    enabledFlag: !backend.running
                     label: qsTr("--no-theme")
                     description: qsTr("Seed the config files only. Keeps the theme and wallpaper you "
                                       + "have now; without it the replay re-applies theme.conf and "
@@ -228,6 +230,7 @@ ApplicationWindow {
                 FlagRow {
                     Layout.fillWidth: true
                     Layout.preferredWidth: 1
+                    enabledFlag: !backend.running
                     label: qsTr("--no-reload")
                     description: qsTr("Do not ask the running shell or Hyprland to reload afterwards. "
                                       + "Use it when you intend to restart the session anyway.")
@@ -521,6 +524,7 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Text {
                             text: backend.running ? qsTr("replay running")
+                                                  : backend.scanFailed ? qsTr("could not read payload")
                                                   : backend.logIsError ? qsTr("replay failed")
                                                                        : qsTr("replay output")
                             font.family: theme.pixelFontFamily
@@ -579,13 +583,11 @@ ApplicationWindow {
         }
         }
 
-        FlatpaksPage {
-            visible: tabs.currentIndex === 1
-        }
+        // StackLayout itself shows only the current page; binding visible
+        // here too would fight the layout manager for the same property.
+        FlatpaksPage { }
 
-        WhatsNewPage {
-            visible: tabs.currentIndex === 2
-        }
+        WhatsNewPage { }
     }
 
 }

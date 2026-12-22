@@ -57,7 +57,7 @@ exists only in `$HOME` loses its slot. Those ids are listed with the
 | `P` | rescan the payload |
 | `U` | show only files the replay would touch (or all of them) |
 | `L` | show/hide the output of the last replay |
-| `Q` / `Esc` | quit |
+| `Q` / `Esc` / `Ctrl+Q` | quit |
 
 The `--no-theme` switch is on the window, not in a man page: it seeds the config
 files but leaves your theme and wallpaper alone, where the default replay
@@ -69,7 +69,8 @@ the running shell and Hyprland to reload.
 ```text
 hurureplay                      the window
 hurureplay --autostart          the window, but only if a replay is needed
-hurureplay --check              one line; exit 0 in sync, 1 replay needed, 2 no payload
+hurureplay --check              one line; exit 0 in sync, 1 replay needed, 2 no payload,
+                                3 scan failed (timed out or no usable plan)
 hurureplay --json               the same verdict as JSON
 hurureplay --replay [--no-theme] [--no-reload]
                                 run the replay with no window
@@ -77,7 +78,10 @@ hurureplay --replay [--no-theme] [--no-reload]
 
 `--check`/`--json` are what an autostart entry, a timer or an agent should use;
 neither needs a display. `--json` also carries the changed paths and the plugins
-that would be switched off, so a board or a script can act on it.
+that would be switched off, so a board or a script can act on it. Both are
+read-only scans: they report a new image without recording it as seen, so
+polling them cannot consume the notice before the window shows it. A scan that
+times out or yields no usable plan exits 3 — it is never reported as in sync.
 
 ## Being told after a rebase
 
@@ -149,5 +153,7 @@ icon.
   `rpm-ostree status`, and a walk of only the directories the payload owns — not
   of `$HOME`, which stalls on the rclone FUSE mounts.
 - State (`~/.local/state/hurunagus/replay-helper.json`) holds the last seen image,
-  the last replay and the switch positions. Deleting it costs one "new image"
-  notice and two remembered checkboxes.
+  the last replay and the switch positions. Writers merge their own fields
+  into the file on disk, so concurrent `--check` polls and a window do not
+  clobber each other. Deleting it costs one "new image" notice and two
+  remembered checkboxes.

@@ -28,6 +28,7 @@
 #include <QDir>
 #include <QStandardPaths>
 #include <QFile>
+#include <QFileInfo>
 
 #include "status.h"
 #include "welcome.h"
@@ -41,6 +42,7 @@ struct Options {
     QString shotPath;
     int tab = 0;
     QString welcomeDir;
+    QString error;
     bool markOffer = false;
     bool check = false;
     bool json = false;
@@ -55,8 +57,19 @@ struct Options {
 Options parseOptions(int argc, char *argv[])
 {
     Options options;
+    // Strict on purpose: this binary is driven by timers and autostart
+    // entries, where a silently ignored typo (--chek) launching a window --
+    // or aborting headless for want of a display -- is the worst outcome.
     for (int i = 1; i < argc; ++i) {
         const QString argument = QString::fromLocal8Bit(argv[i]);
+        auto takeValue = [&options, &i, argc, argv, &argument]() -> QString {
+            if (i + 1 >= argc) {
+                options.error = QStringLiteral("%1 needs a value.").arg(argument);
+                return QString();
+            }
+            return QString::fromLocal8Bit(argv[++i]);
+        };
+
         if (argument == QLatin1String("--check"))
             options.check = true;
         else if (argument == QLatin1String("--json"))
@@ -75,16 +88,43 @@ Options parseOptions(int argc, char *argv[])
             options.version = true;
         else if (argument == QLatin1String("--mark-offer-on-exit"))
             options.markOffer = true;
-        else if (argument == QLatin1String("--welcome-dir") && i + 1 < argc)
-            options.welcomeDir = QString::fromLocal8Bit(argv[++i]);
-        else if (argument == QLatin1String("--tab") && i + 1 < argc)
-            options.tab = QString::fromLocal8Bit(argv[++i]).toInt();
-        else if (argument == QLatin1String("--shot") && i + 1 < argc)
-            options.shotPath = QString::fromLocal8Bit(argv[++i]);
-        else if (argument == QLatin1String("--payload-dir") && i + 1 < argc)
-            options.payloadDir = QString::fromLocal8Bit(argv[++i]);
-        else if (argument == QLatin1String("--home") && i + 1 < argc)
-            options.home = QString::fromLocal8Bit(argv[++i]);
+        else if (argument == QLatin1String("--welcome-dir"))
+            options.welcomeDir = takeValue();
+        else if (argument == QLatin1String("--tab")) {
+            const QString value = takeValue();
+            if (!options.error.isEmpty())
+                continue;
+            bool ok = false;
+            options.tab = value.toInt(&ok);
+            if (!ok || options.tab < 0 || options.tab > 2)
+                options.error = QStringLiteral("--tab needs 0, 1 or 2 (got '%1').").arg(value);
+        } else if (argument == QLatin1String("--shot"))
+            options.shotPath = takeValue();
+        else if (argument == QLatin1String("--payload-dir"))
+            options.payloadDir = takeValue();
+        else if (argument == QLatin1String("--home"))
+            options.home = takeValue();
+        else {
+            options.error = argument.startsWith(QLatin1Char('-'))
+                                ? QStringLiteral("unknown option '%1'.").arg(argument)
+                                : QStringLiteral("unexpected argument '%1'.").arg(argument);
+        }
+    }
+
+    if (options.error.isEmpty()) {
+        const int modes = (options.check ? 1 : 0) + (options.json ? 1 : 0)
+            + (options.replay ? 1 : 0) + (options.autoStart ? 1 : 0)
+            + (options.help ? 1 : 0) + (options.version ? 1 : 0);
+        if (modes > 1)
+            options.error =
+                QString("choose only one mode (--check, --json, --replay, "
+                        "--autostart, --help, --version).");
+        else if ((options.noTheme || options.noReload) && !options.replay)
+            options.error = QString("--no-theme/--no-reload belong to --replay; "
+                                    "the window has switches for them.");
+        else if (options.markOffer && modes != 0)
+            options.error = QString("--mark-offer-on-exit is set internally by "
+                                    "--autostart for the window it opens.");
     }
 
     // A GUI application needs a platform plugin, and with no display
@@ -100,9 +140,10 @@ void printHelp()
            "Shows whether omarchy-hurunagus-configs needs to run against the payload of "
            "the\nrunning image, and can run it.\n\n"
            "  (no options)      the window\n"
-           "  --autostart       the window, but only when a replay is actually needed\n"
+           "  --autostart       the window, but only when a replay is needed or the\n"
+           "                    image's flatpak list has never been offered\n"
            "  --check           one-line verdict; exit 0 in sync, 1 replay needed,\n"
-           "                    2 no payload on this image\n"
+           "                    2 no payload on this image, 3 scan failed\n"
            "  --json            the same verdict as JSON\n"
            "  --replay          run omarchy-hurunagus-configs now, no window\n"
            "  --no-theme        with --replay: do not re-apply theme or wallpaper\n"
@@ -117,15 +158,22 @@ void printHelp()
     out.flush();
 }
 
-int verdictExitCode(const Status &status)
+// 0 in sync, 1 replay needed, 2 no payload, 3 could not scan. A scan that
+// timed out or failed is never reported as in sync -- that false green is
+// exactly what a drift checker must not emit.
+int verdictExitCode(const Status &status, bool scanComplete)
 {
+    if (!scanComplete || status.scanFailed())
+        return 3;
     if (!status.payloadPresent())
         return 2;
     return status.needsReplay() ? 1 : 0;
 }
 
-// One scan, then the verdict. Shared by --check, --json and the autostart path.
-void scanOnce(Status &status, int timeoutMs = 15000)
+// One scan, then the verdict. Returns false on timeout (status may still be
+// scanning; callers must not act on its counts). Shared by --check, --json,
+// --replay and the autostart path.
+bool scanOnce(Status &status, int timeoutMs = 15000)
 {
     QEventLoop loop;
     QObject::connect(&status, &Status::changed, &loop, [&status, &loop]() {
@@ -135,14 +183,42 @@ void scanOnce(Status &status, int timeoutMs = 15000)
     // Never hang a script on a wedged rpm-ostree.
     QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
     status.refresh();
+    // A scan that settled synchronously (tool would not start) has already
+    // quit the loop before exec() -- honour the result directly.
+    if (!status.scanning())
+        return true;
     loop.exec();
+    return !status.scanning();
+}
+
+QString flatpakMarkerPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+        + QStringLiteral("/flatpak-offer-seen");
+}
+
+bool waitForWelcome(Welcome &welcome, int timeoutMs = 17000)
+{
+    bool done = false;
+    QEventLoop loop;
+    QObject::connect(&welcome, &Welcome::refreshed, &loop, [&done, &loop]() {
+        done = true;
+        loop.quit();
+    });
+    QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+    welcome.refreshCandidates();
+    if (done)
+        return true;
+    loop.exec();
+    return done;
 }
 
 int runCheck(int argc, char *argv[], const Options &options, bool json)
 {
     QCoreApplication app(argc, argv);
-    Status status(options.payloadDir, options.home);
-    scanOnce(status);
+    // Read-only: a polling --check/--json must not consume the new-image notice.
+    Status status(options.payloadDir, options.home, nullptr, true);
+    const bool complete = scanOnce(status);
 
     QTextStream out(stdout);
     if (json) {
@@ -159,6 +235,10 @@ int runCheck(int argc, char *argv[], const Options &options, bool json)
         object.insert(QStringLiteral("imageChanged"), status.imageChanged());
         object.insert(QStringLiteral("staged"), status.staged());
         object.insert(QStringLiteral("stagedVersion"), status.stagedVersion());
+        object.insert(QStringLiteral("scanning"), status.scanning());
+        object.insert(QStringLiteral("scanFailed"), status.scanFailed());
+        object.insert(QStringLiteral("scanError"), status.scanError());
+        object.insert(QStringLiteral("complete"), complete);
         object.insert(QStringLiteral("headline"), status.headline());
         object.insert(QStringLiteral("detail"), status.detail());
         object.insert(QStringLiteral("command"),
@@ -183,20 +263,30 @@ int runCheck(int argc, char *argv[], const Options &options, bool json)
         object.insert(QStringLiteral("wouldDisable"), risky);
 
         out << QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Indented));
+    } else if (!complete) {
+        out << "Could not check the payload\n";
+        out << "The scan did not finish in time; no verdict.\n";
     } else {
         out << status.headline() << '\n';
         out << status.detail() << '\n';
     }
     out.flush();
-    return verdictExitCode(status);
+    return verdictExitCode(status, complete);
 }
 
 // The scriptable replay: no window, the command's own output on stdout.
 int runReplayCli(int argc, char *argv[], const Options &options)
 {
     QCoreApplication app(argc, argv);
-    Status status(options.payloadDir, options.home);
-    scanOnce(status, 20000);
+    Status status(options.payloadDir, options.home, nullptr, true);
+    if (!scanOnce(status, 20000)) {
+        // Still scanning: replay() would refuse and emit nothing, leaving
+        // this loop to wait out the full timeout below. Fail now instead.
+        QTextStream(stderr) << "hurureplay: payload scan did not finish; not replaying.\n";
+        return 3;
+    }
+    if (status.scanFailed())
+        QTextStream(stderr) << "hurureplay: " << status.scanError() << '\n';
 
     int code = 1;
     QEventLoop loop;
@@ -219,6 +309,10 @@ int main(int argc, char *argv[])
 {
     const Options options = parseOptions(argc, argv);
 
+    if (!options.error.isEmpty()) {
+        QTextStream(stderr) << "hurureplay: " << options.error << "\nTry 'hurureplay --help'.\n";
+        return 2;
+    }
     if (options.help) {
         QCoreApplication app(argc, argv);
         printHelp();
@@ -230,7 +324,7 @@ int main(int argc, char *argv[])
         return 0;
     }
     // --check and --json are the scriptable pair: exit 1 means "run the replay",
-    // 0 means "in sync", 2 means "no payload on this image".
+    // 0 means "in sync", 2 means "no payload on this image", 3 "scan failed".
     if (options.check || options.json)
         return runCheck(argc, argv, options, options.json);
     if (options.replay)
@@ -244,19 +338,32 @@ int main(int argc, char *argv[])
     if (options.autoStart && options.shotPath.isEmpty()) {
         QCoreApplication app(argc, argv);
         QCoreApplication::setApplicationName(QStringLiteral("hurureplay"));
-        Status status(options.payloadDir, options.home);
-        scanOnce(status, 8000);
+        // Read-only: this preliminary scan must not mark the image as seen --
+        // the window it spawns is what announces the new image.
+        Status status(options.payloadDir, options.home, nullptr, true);
+        if (!scanOnce(status, 8000)) {
+            QTextStream(stderr) << "hurureplay: payload scan timed out at login.\n";
+            return 3;
+        }
+        if (status.scanFailed()) {
+            QTextStream(stderr) << "hurureplay: " << status.scanError() << '\n';
+            return 3;
+        }
 
         // Two reasons to show up at login, and nothing else: $HOME has drifted
         // from the image, or this box has never been offered the image's flatpak
         // list. The second is remembered with a marker so it is an offer once,
-        // not a window every morning.
-        Welcome welcome(options.welcomeDir);
-        welcome.refresh();
-        const QString marker = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-                               + QStringLiteral("/flatpak-offer-seen");
-        const bool offerFlatpaks = welcome.candidateCount() > 0 && !QFile::exists(marker);
+        // not a window every morning. Only the candidate list is needed here,
+        // so this waits for the list read alone -- no db diff at login; and
+        // when drift already decides the window, the list check is skipped.
         const bool needsReplay = status.needsReplay();
+        bool offerFlatpaks = false;
+        if (!needsReplay) {
+            Welcome welcome(options.welcomeDir);
+            const bool listChecked = waitForWelcome(welcome);
+            offerFlatpaks = listChecked && welcome.installedKnown()
+                && welcome.candidateCount() > 0 && !QFile::exists(flatpakMarkerPath());
+        }
 
         if (!needsReplay && !offerFlatpaks)
             return 0;
@@ -270,10 +377,17 @@ int main(int argc, char *argv[])
             arguments << QStringLiteral("--home") << options.home;
         // A drifted $HOME is the thing that must be seen, so it keeps tab 0; the
         // flatpak offer opens on its own tab only when nothing else is due.
-        if (!needsReplay && offerFlatpaks)
+        // The seen-marker is written only for that flatpak-first window: a
+        // drift window that merely happened to open must not burn the offer
+        // the user never saw -- it will be offered once the replay is done.
+        if (!needsReplay && offerFlatpaks) {
             arguments << QStringLiteral("--tab") << QStringLiteral("1");
-        arguments << QStringLiteral("--mark-offer-on-exit");
-        QProcess::startDetached(QCoreApplication::applicationFilePath(), arguments);
+            arguments << QStringLiteral("--mark-offer-on-exit");
+        }
+        if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), arguments)) {
+            QTextStream(stderr) << "hurureplay: could not start the window.\n";
+            return 1;
+        }
         return 0;
     }
 
@@ -299,6 +413,8 @@ int main(int argc, char *argv[])
 
     if (!options.shotPath.isEmpty()) {
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+        if (!window)
+            return 1;
         window->setVisible(true);
         // Long enough for the plan (one bash run) and the deployment read.
         QTimer::singleShot(2500, &app, [window, shot = options.shotPath]() {
@@ -309,12 +425,15 @@ int main(int argc, char *argv[])
     }
 
     const int exitCode = app.exec();
-    if (options.markOffer) {
-        const QDir state(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
-        state.mkpath(QStringLiteral("."));
-        QFile marker(state.filePath(QStringLiteral("flatpak-offer-seen")));
-        if (marker.open(QIODevice::WriteOnly))
+    if (options.markOffer && exitCode == 0) {
+        const QString path = flatpakMarkerPath();
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile marker(path);
+        if (marker.open(QIODevice::WriteOnly)) {
             marker.write(QDateTime::currentDateTimeUtc().toString(Qt::ISODate).toUtf8());
+        } else {
+            QTextStream(stderr) << "hurureplay: could not write " << path << '\n';
+        }
     }
     return exitCode;
 }

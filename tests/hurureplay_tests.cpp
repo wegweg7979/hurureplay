@@ -9,7 +9,70 @@
 #include <QTemporaryDir>
 
 #include "status.h"
+#include "theme.h"
 #include "welcome.h"
+
+#include <QJsonDocument>
+
+#include <functional>
+
+namespace {
+
+bool writeExecutable(const QString &path, const QString &content)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        return false;
+    file.write(content.toUtf8());
+    file.close();
+    return file.setPermissions(file.permissions() | QFileDevice::ExeOwner | QFileDevice::ExeUser
+                                | QFileDevice::ExeGroup | QFileDevice::ExeOther);
+}
+
+// Fake rpm-ostree: answers `status --json` with a booted new image and,
+// optionally, a staged one.
+QString fakeRpmOstree(bool staged)
+{
+    const QString stagedEntry = staged
+        ? QStringLiteral(R"json(,{"version":"staged-image","checksum":"aaaa1111bbbb2222","booted":false,"staged":true})json")
+        : QString();
+    return QString("#!/bin/sh\n"
+                          "cat <<'JSON'\n"
+                          "{\"deployments\":[{\"version\":\"new-image\","
+                          "\"checksum\":\"ce83b9a77de2f670\",\"timestamp\":1796266111,"
+                          "\"booted\":true,\"staged\":false}%1]}\n"
+                          "JSON\n")
+        .arg(stagedEntry);
+}
+
+bool writeStateFile(const QString &home, const QString &seenImage)
+{
+    const QString dir = home + QStringLiteral("/.local/state/hurunagus");
+    if (!QDir().mkpath(dir))
+        return false;
+    QFile file(dir + QStringLiteral("/replay-helper.json"));
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        return false;
+    file.write(QStringLiteral("{\"seenImage\":\"%1\"}").arg(seenImage).toUtf8());
+    return true;
+}
+
+QString readSeenImage(const QString &home)
+{
+    QFile file(home + QStringLiteral("/.local/state/hurunagus/replay-helper.json"));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return QStringLiteral("<unreadable>");
+    const QJsonDocument document =
+        QJsonDocument::fromJson(file.readAll());
+    return document.object().value(QStringLiteral("seenImage")).toString();
+}
+
+bool waitForScan(Status &status)
+{
+    return QTest::qWaitFor([&status]() { return !status.scanning(); }, 10000);
+}
+
+}  // namespace
 
 class HurureplayTests : public QObject
 {
@@ -30,9 +93,18 @@ private slots:
     void flatpakListParsesIdsAndComments();
     void flatpakListSkipsBlankAndCommentLines();
     void flatpakListKeepsIdsWithDots();
+    void flatpakListSkipsDuplicatesAndMalformedIds();
     void dbDiffSectionsAndUpgrades();
     void dbDiffToleratesNoise();
     void backupScanListsPayloadSiblingsOnly();
+
+    // Integration: fake omarchy-hurunagus-configs / rpm-ostree on PATH, so the
+    // scan lifecycle (fail-closed verdicts, staged reset, read-only scans)
+    // is exercised end to end, not just the parsers.
+    void scanReportsPlanAndStagedDeployment();
+    void readOnlyScanDoesNotMarkImageSeen();
+    void failedPlanIsNotInSync();
+    void themeWatcherFollowsLiveChanges();
 };
 
 void HurureplayTests::planCountsAndKeepsOrder()
@@ -136,7 +208,8 @@ void HurureplayTests::shellIdsSkipDisabledPlugins()
 {
     const QByteArray json = R"({
       "bar": { "layout": {
-        "left": [ { "id": "omarchy.menu" }, { "id": "huru.workspaces" } ],
+        "left": [ { "id": "omarchy.menu" }, { "id": "huru.workspaces" },
+                  { "id": "omarchy.agents" } ],
         "right": [ { "id": "thord.powerprofile" } ]
       } },
       "plugins": [ { "id": "huru.fleet" }, { "id": "dan.weatherboard" } ],
@@ -185,6 +258,8 @@ void HurureplayTests::commandTextCarriesOnlyChosenFlags()
              QStringLiteral("omarchy-hurunagus-configs --no-theme"));
     QCOMPARE(Status::commandText(true, true),
              QStringLiteral("omarchy-hurunagus-configs --no-theme --no-reload"));
+    QCOMPARE(Status::commandText(false, true),
+             QStringLiteral("omarchy-hurunagus-configs --no-reload"));
 }
 
 void HurureplayTests::backupScanListsPayloadSiblingsOnly()
@@ -198,6 +273,14 @@ void HurureplayTests::backupScanListsPayloadSiblingsOnly()
     QVERIFY(payloadFile.open(QIODevice::WriteOnly));
     payloadFile.write("same\n");
     payloadFile.close();
+    // A payload file at the root: its backup directory is the home root
+    // itself (the empty relative path), which must not be skipped.
+    QFile rootFile(payload.path() + QStringLiteral("/root.txt"));
+    QVERIFY(rootFile.open(QIODevice::WriteOnly));
+    rootFile.close();
+    QFile rootBackup(home.path() + QStringLiteral("/root.txt.pre-hurunagus-1799999999"));
+    QVERIFY(rootBackup.open(QIODevice::WriteOnly));
+    rootBackup.close();
 
     QDir(home.path()).mkpath(QStringLiteral("a/b"));
     for (const QString &name : {QStringLiteral("file.txt.pre-hurunagus-1700000000"),
@@ -218,7 +301,8 @@ void HurureplayTests::backupScanListsPayloadSiblingsOnly()
     QCOMPARE(backups.size(), 2);
     QCOMPARE(backups.first().toMap().value(QStringLiteral("stamp")).toString(),
              QStringLiteral("1799999999"));
-    QCOMPARE(backups.first().toMap().value(QStringLiteral("count")).toInt(), 1);
+    // One in a/b/, one at the payload root -- the same replay's stamp.
+    QCOMPARE(backups.first().toMap().value(QStringLiteral("count")).toInt(), 2);
 }
 
 
@@ -264,9 +348,13 @@ void HurureplayTests::dbDiffSectionsAndUpgrades()
     QCOMPARE(rows.size(), 4);
     QCOMPARE(rows.at(0).toMap().value(QStringLiteral("section")).toString(), QStringLiteral("removed"));
     QCOMPARE(rows.at(0).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("firefox"));
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("detail")).toString(),
+             QStringLiteral("1:141.0-1.fc45.x86_64"));
     QCOMPARE(rows.at(2).toMap().value(QStringLiteral("section")).toString(), QStringLiteral("added"));
     QCOMPARE(rows.at(2).toMap().value(QStringLiteral("name")).toString(),
              QStringLiteral("hyprland-guiutils"));
+    QCOMPARE(rows.at(2).toMap().value(QStringLiteral("detail")).toString(),
+             QStringLiteral("0.6.0-1.fc45.x86_64"));
     QCOMPARE(rows.at(3).toMap().value(QStringLiteral("section")).toString(), QStringLiteral("upgraded"));
     QCOMPARE(rows.at(3).toMap().value(QStringLiteral("name")).toString(),
              QStringLiteral("kernel-cachyos"));
@@ -279,6 +367,163 @@ void HurureplayTests::dbDiffToleratesNoise()
     // Empty output (single deployment) and stray text far from any header.
     QCOMPARE(Welcome::parseDbDiff(QString()).size(), 0);
     QCOMPARE(Welcome::parseDbDiff(QStringLiteral("some warning line\n")).size(), 0);
+}
+
+void HurureplayTests::flatpakListSkipsDuplicatesAndMalformedIds()
+{
+    // Duplicates collapse; option-like or whitespace-bearing lines can never
+    // become flatpak arguments when the ids are installed.
+    const auto rows = Welcome::parseFlatpakList(QString(
+        "org.gnome.Loupe\n"
+        "org.gnome.Loupe  # again\n"
+        "--system\n"
+        "not an id\n"
+        "org.gnome.Papers\n"));
+    QCOMPARE(rows.size(), 2);
+    QCOMPARE(rows.at(0).toMap().value(QStringLiteral("id")).toString(),
+             QStringLiteral("org.gnome.Loupe"));
+    QCOMPARE(rows.at(1).toMap().value(QStringLiteral("id")).toString(),
+             QStringLiteral("org.gnome.Papers"));
+}
+
+void HurureplayTests::scanReportsPlanAndStagedDeployment()
+{
+    QTemporaryDir bin;
+    QTemporaryDir payload;
+    QTemporaryDir home;
+    QVERIFY(bin.isValid() && payload.isValid() && home.isValid());
+    QVERIFY(QDir(payload.path()).mkpath(QStringLiteral(".config")));
+    QFile payloadFile(payload.path() + QStringLiteral("/.config/old"));
+    QVERIFY(payloadFile.open(QIODevice::WriteOnly));
+    payloadFile.close();
+    QVERIFY(writeStateFile(home.path(), QStringLiteral("old-image")));
+
+    const QString oldPath = qEnvironmentVariable("PATH");
+    qputenv("PATH", (bin.path() + QLatin1Char(':') + oldPath).toUtf8());
+    QVERIFY(writeExecutable(bin.path() + QStringLiteral("/omarchy-hurunagus-configs"),
+                            QString("#!/bin/sh\n"
+                                             "printf 'create\\t.config/new\\n"
+                                             "identical\\t.config/old\\n'\n")));
+    QVERIFY(writeExecutable(bin.path() + QStringLiteral("/rpm-ostree"), fakeRpmOstree(true)));
+
+    Status status(payload.path(), home.path());
+    status.refresh();
+    QVERIFY(waitForScan(status));
+    QVERIFY(!status.scanFailed());
+    QVERIFY(status.payloadPresent());
+    QVERIFY(status.needsReplay());
+    QCOMPARE(status.createCount(), 1);
+    QCOMPARE(status.identicalCount(), 1);
+    QCOMPARE(status.imageVersion(), QStringLiteral("new-image"));
+    QVERIFY(status.imageChanged());
+    QVERIFY(status.staged());
+    QCOMPARE(status.stagedVersion(), QStringLiteral("staged-image"));
+    // A normal (GUI) scan persists the image as seen...
+    QCOMPARE(readSeenImage(home.path()), QStringLiteral("new-image"));
+
+    // ...but imageChanged is judged against the at-open snapshot, so a rescan
+    // in the same process keeps the notice; and a staged deployment that this
+    // read no longer reports must not linger.
+    QVERIFY(writeExecutable(bin.path() + QStringLiteral("/rpm-ostree"), fakeRpmOstree(false)));
+    status.refresh();
+    QVERIFY(waitForScan(status));
+    QVERIFY(status.imageChanged());
+    QVERIFY(!status.staged());
+    QVERIFY(status.stagedVersion().isEmpty());
+
+    qputenv("PATH", oldPath.toUtf8());
+}
+
+void HurureplayTests::readOnlyScanDoesNotMarkImageSeen()
+{
+    QTemporaryDir bin;
+    QTemporaryDir payload;
+    QTemporaryDir home;
+    QVERIFY(bin.isValid() && payload.isValid() && home.isValid());
+    QVERIFY(QDir(payload.path()).mkpath(QStringLiteral(".config")));
+    QFile payloadFile(payload.path() + QStringLiteral("/.config/old"));
+    QVERIFY(payloadFile.open(QIODevice::WriteOnly));
+    payloadFile.close();
+    QVERIFY(writeStateFile(home.path(), QStringLiteral("old-image")));
+
+    const QString oldPath = qEnvironmentVariable("PATH");
+    qputenv("PATH", (bin.path() + QLatin1Char(':') + oldPath).toUtf8());
+    QVERIFY(writeExecutable(bin.path() + QStringLiteral("/omarchy-hurunagus-configs"),
+                            QString("#!/bin/sh\n"
+                                             "printf 'identical\\t.config/old\\n'\n")));
+    QVERIFY(writeExecutable(bin.path() + QStringLiteral("/rpm-ostree"), fakeRpmOstree(false)));
+
+    // The --check/--autostart shape: reports the new image, writes nothing.
+    Status status(payload.path(), home.path(), nullptr, true);
+    status.refresh();
+    QVERIFY(waitForScan(status));
+    QVERIFY(status.imageChanged());
+    QCOMPARE(status.imageVersion(), QStringLiteral("new-image"));
+    QCOMPARE(readSeenImage(home.path()), QStringLiteral("old-image"));
+
+    qputenv("PATH", oldPath.toUtf8());
+}
+
+void HurureplayTests::failedPlanIsNotInSync()
+{
+    QTemporaryDir bin;
+    QTemporaryDir payload;
+    QTemporaryDir home;
+    QVERIFY(bin.isValid() && payload.isValid() && home.isValid());
+    QVERIFY(QDir(payload.path()).mkpath(QStringLiteral(".config")));
+    QFile payloadFile(payload.path() + QStringLiteral("/.config/old"));
+    QVERIFY(payloadFile.open(QIODevice::WriteOnly));
+    payloadFile.close();
+
+    const QString oldPath = qEnvironmentVariable("PATH");
+    qputenv("PATH", (bin.path() + QLatin1Char(':') + oldPath).toUtf8());
+    // Exits nonzero printing no plan at all: the old code called this in sync.
+    QVERIFY(writeExecutable(bin.path() + QStringLiteral("/omarchy-hurunagus-configs"),
+                            QString("#!/bin/sh\n"
+                                             "echo boom >&2\n"
+                                             "exit 1\n")));
+    QVERIFY(writeExecutable(bin.path() + QStringLiteral("/rpm-ostree"), fakeRpmOstree(false)));
+
+    Status status(payload.path(), home.path());
+    status.refresh();
+    QVERIFY(waitForScan(status));
+    QVERIFY(status.payloadPresent());
+    QVERIFY(status.scanFailed());
+    QVERIFY(!status.scanError().isEmpty());
+    QVERIFY(!status.inSync());
+    QVERIFY(!status.needsReplay());
+    QCOMPARE(status.headline(), QStringLiteral("Could not check the payload"));
+
+    qputenv("PATH", oldPath.toUtf8());
+}
+
+void HurureplayTests::themeWatcherFollowsLiveChanges()
+{
+    QTemporaryDir themeDir;
+    QVERIFY(themeDir.isValid());
+    const QString colorsPath = themeDir.path() + QStringLiteral("/colors.toml");
+    {
+        QFile file(colorsPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write("accent = \"#112233\"\nbackground = \"#abcdef\"\n");
+    }
+
+    Theme theme(themeDir.path());
+    QCOMPARE(theme.accent(), QStringLiteral("#112233"));
+    QCOMPARE(theme.background(), QStringLiteral("#abcdef"));
+
+    {
+        QFile file(colorsPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Text));
+        file.write("accent = \"#445566\"\n");
+    }
+
+    // The watcher (not a restart) must pick the change up via the debounce,
+    // and a key missing from the new file falls back to the default colour,
+    // not the previous theme's.
+    QVERIFY(QTest::qWaitFor([&theme]() { return theme.accent() == QLatin1String("#445566"); },
+                            3000));
+    QCOMPARE(theme.background(), QStringLiteral("#1a1b26"));
 }
 
 QTEST_MAIN(HurureplayTests)

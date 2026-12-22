@@ -41,6 +41,13 @@ Theme::Theme(const QString &currentDirectory, QObject *parent, const QString &hy
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(120);
     connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
+    // The watcher half of live-following: any change under the theme directory
+    // (file rewritten, directory re-symlinked) restarts the debounce, and the
+    // reload re-arms the watcher on the new paths.
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this,
+            [this](const QString &) { m_debounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this,
+            [this](const QString &) { m_debounce.start(); });
 
     // Rounding can change at runtime (a theme may set it) and lives behind
     // `hyprctl`, so poll rather than watch a file.
@@ -54,7 +61,16 @@ Theme::Theme(const QString &currentDirectory, QObject *parent, const QString &hy
     refreshRounding();
 }
 
-Theme::~Theme() = default;
+Theme::~Theme()
+{
+    if (m_rounding && m_rounding->state() != QProcess::NotRunning) {
+        m_rounding->terminate();
+        if (!m_rounding->waitForFinished(1000)) {
+            m_rounding->kill();
+            m_rounding->waitForFinished(1000);
+        }
+    }
+}
 
 QHash<QString, QString> Theme::readColors(const QString &path)
 {
@@ -107,21 +123,28 @@ void Theme::reload()
     const QHash<QString, QString> colors =
         readColors(m_currentDirectory + QStringLiteral("/colors.toml"));
 
-    m_accent = valueFor(colors, QStringLiteral("accent"), m_accent);
-    m_background = valueFor(colors, QStringLiteral("background"), m_background);
-    m_darkBackground = valueFor(colors, QStringLiteral("dark_background"), m_darkBackground);
-    m_darkerBackground = valueFor(colors, QStringLiteral("darker_background"), m_darkerBackground);
-    m_lighterBackground = valueFor(colors, QStringLiteral("lighter_background"), m_lighterBackground);
-    m_foreground = valueFor(colors, QStringLiteral("foreground"), m_foreground);
-    m_brightForeground = valueFor(colors, QStringLiteral("bright_foreground"), m_brightForeground);
-    m_muted = valueFor(colors, QStringLiteral("muted"), m_muted);
-    m_red = valueFor(colors, QStringLiteral("red"), m_red);
-    m_yellow = valueFor(colors, QStringLiteral("yellow"), m_yellow);
-    m_green = valueFor(colors, QStringLiteral("green"), m_green);
+    // Fall back to the built-in defaults, not to whatever the previous theme
+    // set: a key missing from the new theme must not keep the old colour.
+    m_accent = valueFor(colors, QStringLiteral("accent"), QStringLiteral("#7aa2f7"));
+    m_background = valueFor(colors, QStringLiteral("background"), QStringLiteral("#1a1b26"));
+    m_darkBackground =
+        valueFor(colors, QStringLiteral("dark_background"), QStringLiteral("#13141c"));
+    m_darkerBackground =
+        valueFor(colors, QStringLiteral("darker_background"), QStringLiteral("#0e0e14"));
+    m_lighterBackground =
+        valueFor(colors, QStringLiteral("lighter_background"), QStringLiteral("#24283b"));
+    m_foreground = valueFor(colors, QStringLiteral("foreground"), QStringLiteral("#a9b1d6"));
+    m_brightForeground =
+        valueFor(colors, QStringLiteral("bright_foreground"), QStringLiteral("#c0caf5"));
+    m_muted = valueFor(colors, QStringLiteral("muted"), QStringLiteral("#414868"));
+    m_red = valueFor(colors, QStringLiteral("red"), QStringLiteral("#f7768e"));
+    m_yellow = valueFor(colors, QStringLiteral("yellow"), QStringLiteral("#e0af68"));
+    m_green = valueFor(colors, QStringLiteral("green"), QStringLiteral("#9ece6a"));
 
     // Omarchy records the theme by name beside the directory it links to.
     const QString themeName =
         QFileInfo(m_currentDirectory).dir().absoluteFilePath(QStringLiteral("theme.name"));
+    m_name = QStringLiteral("omarchy");
     QFile nameFile(themeName);
     if (nameFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
         const QString name = QString::fromUtf8(nameFile.readAll()).trimmed();
@@ -134,6 +157,7 @@ void Theme::reload()
     const QString shellToml = qEnvironmentVariable(
         "HURUREPLAY_SHELL_TOML",
         QDir::homePath() + QStringLiteral("/.config/omarchy/shell.toml"));
+    m_fontFamily = QStringLiteral("monospace");
     QFile toml(shellToml);
     if (toml.open(QIODevice::ReadOnly | QIODevice::Text)) {
         static const QRegularExpression fontRe(
@@ -150,18 +174,41 @@ void Theme::reload()
 
 void Theme::refreshRounding()
 {
-    QProcess proc;
-    proc.start(m_hyprctl, {QStringLiteral("-j"), QStringLiteral("getoption"),
-                           QStringLiteral("decoration:rounding")});
-    if (!proc.waitForFinished(1200) || proc.exitStatus() != QProcess::NormalExit)
+    // Async, unlike the old synchronous version: a hung hyprctl must not stall
+    // the GUI thread every poll. One read at a time; the next tick retries.
+    if (m_rounding)
         return;
-    static const QRegularExpression intRe(QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
-    const auto match = intRe.match(QString::fromUtf8(proc.readAllStandardOutput()));
-    if (!match.hasMatch())
-        return;
-    const int radius = std::max(0, match.captured(1).toInt());
-    if (radius == m_radius)
-        return;
-    m_radius = radius;
-    emit changed();
+    auto *proc = new QProcess(this);
+    m_rounding = proc;
+    proc->setProgram(m_hyprctl);
+    proc->setArguments({QStringLiteral("-j"), QStringLiteral("getoption"),
+                        QStringLiteral("decoration:rounding")});
+
+    connect(proc, &QProcess::finished, this,
+            [this, proc](int, QProcess::ExitStatus status) {
+                if (m_rounding != proc)
+                    return;
+                const QString out = QString::fromUtf8(proc->readAllStandardOutput());
+                proc->deleteLater();
+                m_rounding = nullptr;
+                if (status != QProcess::NormalExit)
+                    return;
+                static const QRegularExpression intRe(
+                    QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
+                const auto match = intRe.match(out);
+                if (!match.hasMatch())
+                    return;
+                const int radius = std::max(0, match.captured(1).toInt());
+                if (radius == m_radius)
+                    return;
+                m_radius = radius;
+                emit changed();
+            });
+
+    proc->start();
+    if (!proc->waitForStarted(1200)) {
+        proc->deleteLater();
+        if (m_rounding == proc)
+            m_rounding = nullptr;
+    }
 }

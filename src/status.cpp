@@ -9,9 +9,13 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
+#include <QMap>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
+
+#include <algorithm>
 
 namespace {
 
@@ -64,12 +68,14 @@ void walkIds(const QJsonValue &value, QStringList *ids, QStringList *disabled)
 
 }  // namespace
 
-Status::Status(const QString &payloadDir, const QString &home, QObject *parent)
+Status::Status(const QString &payloadDir, const QString &home, QObject *parent,
+               bool readOnlyScan)
     : QObject(parent),
       m_payloadDir(payloadDir.isEmpty()
                        ? QStringLiteral("/usr/share/hurunagus/config")
                        : payloadDir),
-      m_home(home.isEmpty() ? QDir::homePath() : home)
+      m_home(home.isEmpty() ? QDir::homePath() : home),
+      m_readOnlyScan(readOnlyScan)
 {
     m_themeConf = QStringLiteral("/usr/share/hurunagus/theme.conf");
     if (!payloadDir.isEmpty()) {
@@ -85,13 +91,18 @@ Status::Status(const QString &payloadDir, const QString &home, QObject *parent)
 
 // Quitting while a scan or a replay is still running otherwise leaves Qt warning
 // "QProcess: Destroyed while process is still running" and orphans the child.
+// Terminate first so a replay caught mid-write gets a chance to stop cleanly;
+// kill only if it ignores that. The deployment read is tracked too now.
 Status::~Status()
 {
-    for (QProcess *process : {m_scan, m_replay}) {
-        if (!process)
+    for (QProcess *process : {m_scan, m_replay, m_deployments}) {
+        if (!process || process->state() == QProcess::NotRunning)
             continue;
-        process->kill();
-        process->waitForFinished(1000);
+        process->terminate();
+        if (!process->waitForFinished(1000)) {
+            process->kill();
+            process->waitForFinished(1000);
+        }
     }
 }
 
@@ -259,21 +270,44 @@ void Status::readState()
     m_lastReplayImage = object.value(QStringLiteral("lastReplayImage")).toString();
     m_noTheme = object.value(QStringLiteral("noTheme")).toBool(false);
     m_noReload = object.value(QStringLiteral("noReload")).toBool(false);
+    m_seenImageOnOpen = m_seenImage;
     m_previousImage = m_seenImage;
 }
 
-void Status::writeState()
+void Status::writeState(const QStringList &fields)
 {
+    if (fields.isEmpty())
+        return;
     const QFileInfo info(statePath());
     if (!QDir().mkpath(info.absolutePath()))
         return;
 
+    // Merge-on-write under a lock: start from what is on disk now and overlay
+    // only the fields this caller owns. Writing our whole in-memory snapshot
+    // would clobber newer fields another process (a --check timer, a
+    // second window) recorded since we read the file at construction.
+    QLockFile lock(statePath() + QStringLiteral(".lock"));
+    const bool locked = lock.tryLock(1000);
+    Q_UNUSED(locked);
+
     QJsonObject object;
-    object.insert(QStringLiteral("seenImage"), m_seenImage);
-    object.insert(QStringLiteral("lastReplayAt"), m_lastReplayAt);
-    object.insert(QStringLiteral("lastReplayImage"), m_lastReplayImage);
-    object.insert(QStringLiteral("noTheme"), m_noTheme);
-    object.insert(QStringLiteral("noReload"), m_noReload);
+    QFile existing(statePath());
+    if (existing.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QJsonDocument document = QJsonDocument::fromJson(existing.readAll());
+        if (document.isObject())
+            object = document.object();
+    }
+
+    if (fields.contains(QStringLiteral("seenImage")))
+        object.insert(QStringLiteral("seenImage"), m_seenImage);
+    if (fields.contains(QStringLiteral("lastReplayAt")))
+        object.insert(QStringLiteral("lastReplayAt"), m_lastReplayAt);
+    if (fields.contains(QStringLiteral("lastReplayImage")))
+        object.insert(QStringLiteral("lastReplayImage"), m_lastReplayImage);
+    if (fields.contains(QStringLiteral("noTheme")))
+        object.insert(QStringLiteral("noTheme"), m_noTheme);
+    if (fields.contains(QStringLiteral("noReload")))
+        object.insert(QStringLiteral("noReload"), m_noReload);
 
     // Atomic: a half-written state file would be read as "no state" and make the
     // app claim the image changed on the next start.
@@ -290,12 +324,16 @@ void Status::rememberFlags(bool noTheme, bool noReload)
         return;
     m_noTheme = noTheme;
     m_noReload = noReload;
-    writeState();
+    writeState({QStringLiteral("noTheme"), QStringLiteral("noReload")});
     emit changed();
 }
 
 void Status::readThemeConf()
 {
+    // Clear first: a deleted/unreadable theme.conf must not leave the previous
+    // scan's theme and wallpaper on screen.
+    m_themeName.clear();
+    m_background.clear();
     QFile file(m_themeConf);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
         return;
@@ -361,12 +399,39 @@ void Status::collectBackups()
     m_backups = m_payloadPresent ? scanBackups(m_payloadDir, m_home) : QVariantList();
 }
 
+// A scan that could not produce a verdict. Distinct from "no payload": the
+// directory is there, but the tool crashed, would not start, or printed no
+// usable plan -- none of which may be reported as "in sync".
+void Status::failScan(const QString &message)
+{
+    m_scanFailed = true;
+    m_scanError = message;
+    m_entries.clear();
+    m_created = m_backedUp = m_identical = m_changes = 0;
+    m_logIsError = true;
+    appendLog(message);
+    emit changed();
+}
+
+void Status::clearDeploymentContext()
+{
+    m_imageVersion.clear();
+    m_imageDigest.clear();
+    m_imageBootedAt.clear();
+    m_previousImage = m_seenImageOnOpen;
+    m_imageChanged = false;
+    m_staged = false;
+    m_stagedVersion.clear();
+}
+
 void Status::refresh()
 {
     if (m_scanning || running())
         return;
 
     m_scanning = true;
+    m_scanFailed = false;
+    m_scanError.clear();
     m_entries.clear();
     m_created = m_backedUp = m_identical = m_changes = 0;
     m_payloadPresent = QFileInfo(m_payloadDir).isDir();
@@ -383,29 +448,66 @@ void Status::refresh()
 
 void Status::startPlan()
 {
+    m_scanStdout.clear();
+    m_scanStderr.clear();
     m_scan = new QProcess(this);
     m_scan->setProgram(executablePath());
     m_scan->setArguments({QStringLiteral("--plan")});
     m_scan->setProcessChannelMode(QProcess::SeparateChannels);
     m_scan->setProcessEnvironment(childEnv());
 
+    // Drain both channels as they arrive: reading only at finished would let
+    // a chatty tool block on a full pipe while we wait for it to exit.
+    connect(m_scan, &QProcess::readyReadStandardOutput, this, [this]() {
+        if (m_scan)
+            m_scanStdout += m_scan->readAllStandardOutput();
+    });
+    connect(m_scan, &QProcess::readyReadStandardError, this, [this]() {
+        if (m_scan)
+            m_scanStderr += m_scan->readAllStandardError();
+    });
+
     connect(m_scan, &QProcess::finished, this,
-            [this](int, QProcess::ExitStatus status) {
-                const QString out = QString::fromUtf8(m_scan->readAllStandardOutput());
-                const QString err = QString::fromUtf8(m_scan->readAllStandardError());
+            [this](int exitCode, QProcess::ExitStatus status) {
+                if (!m_scan)
+                    return;
+                const QString out =
+                    QString::fromUtf8(m_scanStdout + m_scan->readAllStandardOutput());
+                const QString err =
+                    QString::fromUtf8(m_scanStderr + m_scan->readAllStandardError());
                 m_scan->deleteLater();
                 m_scan = nullptr;
+                m_scanStdout.clear();
+                m_scanStderr.clear();
 
-                if (status != QProcess::NormalExit) {
-                    m_entries.clear();
-                    m_created = m_backedUp = m_identical = m_changes = 0;
-                    m_payloadPresent = false;
-                    appendLog(err.isEmpty() ? tr("The replay command did not start.") : err);
-                    m_logIsError = true;
-                    emit logChanged();
+                const bool crashed = status != QProcess::NormalExit;
+                // A nonzero exit that still printed a full plan is the tool
+                // reporting drift its own way; the lines are the verdict. What
+                // must never pass as "in sync" is a crash or stdout with no
+                // parseable payload files at all.
+                const QVector<PlanLine> lines =
+                    crashed ? QVector<PlanLine>()
+                            : parsePlan(out, &m_created, &m_backedUp, &m_identical);
+
+                if (crashed || lines.isEmpty()) {
+                    const QString firstLine = err.trimmed().section(QLatin1Char('\n'), 0, 0);
+                    QString message;
+                    if (crashed) {
+                        message = firstLine.isEmpty()
+                                      ? tr("The replay command did not finish cleanly.")
+                                      : firstLine;
+                    } else if (exitCode != 0) {
+                        message = tr("The replay command exited %1 without a usable plan.")
+                                      .arg(exitCode);
+                        if (!firstLine.isEmpty())
+                            message += QLatin1Char(' ') + firstLine;
+                    } else {
+                        message = tr("The replay command printed no payload files.");
+                    }
+                    failScan(message);
+                    if (!err.trimmed().isEmpty() && err.trimmed() != message)
+                        appendLog(err.trimmed());
                 } else {
-                    const QVector<PlanLine> lines =
-                        parsePlan(out, &m_created, &m_backedUp, &m_identical);
                     m_entries.clear();
                     for (const PlanLine &line : lines) {
                         m_entries.append(QVariantMap{
@@ -442,10 +544,9 @@ void Status::startPlan()
     if (!m_scan->waitForStarted(2000)) {
         m_scan->deleteLater();
         m_scan = nullptr;
-        appendLog(tr("Could not run %1.").arg(executablePath()));
-        m_logIsError = true;
-        emit logChanged();
-        emit changed();
+        m_scanStdout.clear();
+        m_scanStderr.clear();
+        failScan(tr("Could not run %1.").arg(executablePath()));
         startDeployments();
     }
 }
@@ -454,44 +555,76 @@ void Status::startDeployments()
 {
     // Reading the deployment costs a few hundred milliseconds; the window is
     // already showing what the plan said, so this only fills in the header.
+    // The process is tracked in m_deployments so the destructor can stop it
+    // like the others, and its output is drained as it arrives.
+    m_deploymentOutput.clear();
     auto *proc = new QProcess(this);
+    m_deployments = proc;
     proc->setProgram(QStringLiteral("rpm-ostree"));
     proc->setArguments({QStringLiteral("status"), QStringLiteral("--json")});
+    proc->setProcessChannelMode(QProcess::MergedChannels);
 
-    connect(proc, &QProcess::finished, this, [this, proc](int, QProcess::ExitStatus status) {
-        const QByteArray out = proc->readAllStandardOutput();
-        proc->deleteLater();
-        if (status != QProcess::NormalExit || out.isEmpty()) {
-            finishRefresh();
-            return;
-        }
-
-        const QVector<Deployment> deployments = parseDeployments(out);
-        for (const Deployment &deployment : deployments) {
-            if (deployment.booted) {
-                m_imageVersion = deployment.version;
-                m_imageDigest = deployment.checksum.left(12);
-                m_imageBootedAt = deployment.timestamp;
-            }
-            if (deployment.staged) {
-                m_staged = true;
-                m_stagedVersion = deployment.version;
-            }
-        }
-
-        m_imageChanged = !m_seenImage.isEmpty() && !m_imageVersion.isEmpty()
-            && m_seenImage != m_imageVersion;
-        m_previousImage = m_seenImage;
-        if (!m_imageVersion.isEmpty() && m_seenImage != m_imageVersion) {
-            m_seenImage = m_imageVersion;
-            writeState();
-        }
-        finishRefresh();
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc]() {
+        if (m_deployments == proc)
+            m_deploymentOutput += proc->readAllStandardOutput();
     });
+
+    connect(proc, &QProcess::finished, this,
+            [this, proc](int exitCode, QProcess::ExitStatus status) {
+                if (m_deployments != proc)
+                    return;
+                m_deploymentOutput += proc->readAllStandardOutput();
+                const QByteArray out = m_deploymentOutput;
+                m_deploymentOutput.clear();
+                proc->deleteLater();
+                m_deployments = nullptr;
+
+                if (status != QProcess::NormalExit || exitCode != 0 || out.isEmpty()) {
+                    // Unknown deployment, shown as unknown -- not the previous
+                    // scan's image and staged state presented as current.
+                    clearDeploymentContext();
+                    finishRefresh();
+                    return;
+                }
+
+                // Reset before filling: a rescan must not keep a staged
+                // deployment (or image) that this read no longer reports.
+                clearDeploymentContext();
+                const QVector<Deployment> deployments = parseDeployments(out);
+                for (const Deployment &deployment : deployments) {
+                    if (deployment.booted) {
+                        m_imageVersion = deployment.version;
+                        m_imageDigest = deployment.checksum.left(12);
+                        m_imageBootedAt = deployment.timestamp;
+                    }
+                    if (deployment.staged) {
+                        m_staged = true;
+                        m_stagedVersion = deployment.version;
+                    }
+                }
+
+                // Judge against the image seen when this process started, so
+                // rescans keep the notice; only a persisting scan (the GUI, or
+                // a replay) records it as seen. Read-only scans (--check,
+                // --autostart) report it without consuming it.
+                m_previousImage = m_seenImageOnOpen;
+                m_imageChanged = !m_seenImageOnOpen.isEmpty() && !m_imageVersion.isEmpty()
+                    && m_seenImageOnOpen != m_imageVersion;
+                if (!m_readOnlyScan && !m_imageVersion.isEmpty()
+                    && m_seenImage != m_imageVersion) {
+                    m_seenImage = m_imageVersion;
+                    writeState({QStringLiteral("seenImage")});
+                }
+                finishRefresh();
+            });
 
     proc->start();
     if (!proc->waitForStarted(1500)) {
         proc->deleteLater();
+        if (m_deployments == proc)
+            m_deployments = nullptr;
+        m_deploymentOutput.clear();
+        clearDeploymentContext();
         finishRefresh();
     }
 }
@@ -537,7 +670,7 @@ void Status::replay(bool noTheme, bool noReload)
 
     m_noTheme = noTheme;
     m_noReload = noReload;
-    writeState();
+    writeState({QStringLiteral("noTheme"), QStringLiteral("noReload")});
 
     m_log.clear();
     m_logIsError = false;
@@ -558,19 +691,28 @@ void Status::replay(bool noTheme, bool noReload)
     appendLog(QStringLiteral("$ ") + commandText(noTheme, noReload));
 
     connect(m_replay, &QProcess::readyReadStandardOutput, this, [this]() {
-        appendLog(QString::fromUtf8(m_replay->readAllStandardOutput()));
+        if (m_replay)
+            appendLog(QString::fromUtf8(m_replay->readAllStandardOutput()));
     });
     connect(m_replay, &QProcess::finished, this,
             [this](int exitCode, QProcess::ExitStatus status) {
+                if (!m_replay)
+                    return;
                 appendLog(QString::fromUtf8(m_replay->readAllStandardOutput()));
                 m_lastExit = status == QProcess::NormalExit ? exitCode : -1;
                 m_logIsError = m_lastExit != 0;
+                m_updatedAt = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
                 if (m_lastExit == 0) {
                     m_lastReplayAt = QDateTime::currentDateTime().toString(Qt::ISODate);
                     m_lastReplayImage = m_imageVersion;
+                    // A completed replay is acknowledgement of this image,
+                    // even from a read-only (--replay CLI) scan.
+                    if (!m_imageVersion.isEmpty())
+                        m_seenImage = m_imageVersion;
                     // Remembered here, not after refresh(): a rebase that changes
                     // only the version still deserves a fresh "last replayed".
-                    writeState();
+                    writeState({QStringLiteral("lastReplayAt"), QStringLiteral("lastReplayImage"),
+                                QStringLiteral("seenImage")});
                 }
                 m_replay->deleteLater();
                 m_replay = nullptr;
@@ -587,6 +729,7 @@ void Status::replay(bool noTheme, bool noReload)
         appendLog(tr("Could not run %1.").arg(executablePath()));
         m_logIsError = true;
         m_lastExit = -1;
+        m_updatedAt = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
         emit logChanged();
         emit changed();
         emit finished(false);
@@ -597,6 +740,10 @@ void Status::replay(bool noTheme, bool noReload)
 
 QString Status::headline() const
 {
+    if (m_scanning)
+        return tr("Reading the payload…");
+    if (m_scanFailed)
+        return tr("Could not check the payload");
     if (!m_payloadPresent)
         return tr("No Hurunagus payload here");
     if (needsReplay() && m_imageChanged)
@@ -612,6 +759,11 @@ QString Status::headline() const
 
 QString Status::detail() const
 {
+    if (m_scanning)
+        return tr("Running the image's own --plan against $HOME…");
+    if (m_scanFailed)
+        return m_scanError.isEmpty() ? tr("The payload scan produced no verdict.")
+                                     : m_scanError;
     if (!m_payloadPresent)
         return tr("Expected the payload at %1. This image is not a hurunagus build, "
                   "or the tree is missing.")

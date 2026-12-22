@@ -9,6 +9,26 @@ import QtQuick.Layouts
 Item {
     id: page
 
+    // Declared here, on the page itself: the button and the row delegates
+    // reach these as page.picked / page.selection(), and a property declared
+    // inside the ColumnLayout below would belong to the layout, not the page.
+    // Selection lives here, not in the model: the model is re-read after an
+    // install, and a tick box that forgets itself mid-transaction is worse
+    // than no tick box.
+    property var picked: ({})
+
+    // Only ids still in the list and not installed count: a tick must not
+    // survive into a reinstall (or an install of an id no longer listed).
+    function selection() {
+        const out = []
+        for (let i = 0; i < welcome.flatpaks.length; ++i) {
+            const row = welcome.flatpaks[i]
+            if (page.picked[row.id] && row.installed !== true)
+                out.push(row.id)
+        }
+        return out
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 18
@@ -27,9 +47,12 @@ Item {
             }
 
             Label {
-                text: welcome.listPresent
-                      ? qsTr("%1 of %2 already installed").arg(welcome.installedCount).arg(welcome.flatpaks.length)
-                      : qsTr("no flatpaks.list on this image")
+                text: !welcome.listPresent
+                      ? qsTr("no flatpaks.list on this image")
+                      : !welcome.installedKnown
+                        ? (welcome.busy ? qsTr("checking installed flatpaks…")
+                                        : qsTr("could not check installed flatpaks"))
+                        : qsTr("%1 of %2 already installed").arg(welcome.installedCount).arg(welcome.flatpaks.length)
                 color: theme.muted
                 font.family: theme.fontFamily
                 font.pixelSize: 12
@@ -39,22 +62,9 @@ Item {
 
             Button {
                 text: qsTr("Install selected")
-                enabled: !welcome.busy && page.selection().length > 0
+                enabled: !welcome.busy && welcome.installedKnown && page.selection().length > 0
                 onClicked: welcome.install(page.selection())
             }
-        }
-
-        // Selection lives here, not in the model: the model is re-read after an
-        // install, and a tick box that forgets itself mid-transaction is worse
-        // than no tick box.
-        property var picked: ({})
-
-        function selection() {
-            const out = []
-            for (const id in page.picked)
-                if (page.picked[id])
-                    out.push(id)
-            return out
         }
 
         ListView {
@@ -91,7 +101,7 @@ Item {
 
                     CheckBox {
                         checked: page.picked[row.appId] === true
-                        enabled: !row.installed && !welcome.busy
+                        enabled: !row.installed && welcome.installedKnown && !welcome.busy
                         onToggled: {
                             const next = Object.assign({}, page.picked)
                             next[row.appId] = checked
@@ -144,6 +154,16 @@ Item {
                 font.pixelSize: 11
                 wrapMode: TextArea.WrapAnywhere
             }
+        }
+    }
+
+    // A successful install clears the ticks (the re-read that follows
+    // finished() will also filter installed rows out of selection()).
+    Connections {
+        target: welcome
+        function onFinished(ok) {
+            if (ok)
+                page.picked = ({})
         }
     }
 }

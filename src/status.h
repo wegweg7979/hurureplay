@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QObject>
 #include <QPair>
 #include <QProcess>
@@ -30,6 +31,8 @@ class Status : public QObject
     Q_PROPERTY(bool running READ running NOTIFY changed)
     Q_PROPERTY(bool inSync READ inSync NOTIFY changed)
     Q_PROPERTY(bool needsReplay READ needsReplay NOTIFY changed)
+    Q_PROPERTY(bool scanFailed READ scanFailed NOTIFY changed)
+    Q_PROPERTY(QString scanError READ scanError NOTIFY changed)
 
     Q_PROPERTY(int createCount READ createCount NOTIFY changed)
     Q_PROPERTY(int backupCount READ backupCount NOTIFY changed)
@@ -43,7 +46,6 @@ class Status : public QObject
     Q_PROPERTY(QString imageVersion READ imageVersion NOTIFY changed)
     Q_PROPERTY(QString imageDigest READ imageDigest NOTIFY changed)
     Q_PROPERTY(QString imageBootedAt READ imageBootedAt NOTIFY changed)
-    Q_PROPERTY(QString previousImage READ previousImage NOTIFY changed)
     Q_PROPERTY(bool imageChanged READ imageChanged NOTIFY changed)
     Q_PROPERTY(bool staged READ staged NOTIFY changed)
     Q_PROPERTY(QString stagedVersion READ stagedVersion NOTIFY changed)
@@ -55,7 +57,6 @@ class Status : public QObject
     Q_PROPERTY(bool lastNoTheme READ lastNoTheme NOTIFY changed)
     Q_PROPERTY(bool lastNoReload READ lastNoReload NOTIFY changed)
     Q_PROPERTY(QString lastReplayAt READ lastReplayAt NOTIFY changed)
-    Q_PROPERTY(QString lastReplayImage READ lastReplayImage NOTIFY changed)
 
     Q_PROPERTY(QString headline READ headline NOTIFY changed)
     Q_PROPERTY(QString detail READ detail NOTIFY changed)
@@ -80,15 +81,26 @@ public:
     };
 
     // Both directories are injectable so the tests never touch the real desktop.
+    // A read-only scan (--check/--json/--autostart) reports the new-image notice
+    // but does not persist it as seen: that is the GUI's or a replay's job, so a
+    // polling timer cannot consume the notice before anyone sees the window.
     explicit Status(const QString &payloadDir = {}, const QString &home = {},
-                    QObject *parent = nullptr);
+                    QObject *parent = nullptr, bool readOnlyScan = false);
     ~Status() override;
 
     bool payloadPresent() const { return m_payloadPresent; }
     bool scanning() const { return m_scanning; }
     bool running() const { return m_replay != nullptr; }
-    bool inSync() const { return m_payloadPresent && !m_scanning && m_changes == 0; }
-    bool needsReplay() const { return m_payloadPresent && m_changes > 0; }
+    bool inSync() const
+    {
+        return m_payloadPresent && !m_scanning && !m_scanFailed && m_changes == 0;
+    }
+    bool needsReplay() const
+    {
+        return m_payloadPresent && !m_scanning && !m_scanFailed && m_changes > 0;
+    }
+    bool scanFailed() const { return m_scanFailed; }
+    QString scanError() const { return m_scanError; }
 
     int createCount() const { return m_created; }
     int backupCount() const { return m_backedUp; }
@@ -102,7 +114,6 @@ public:
     QString imageVersion() const { return m_imageVersion; }
     QString imageDigest() const { return m_imageDigest; }
     QString imageBootedAt() const { return m_imageBootedAt; }
-    QString previousImage() const { return m_previousImage; }
     bool imageChanged() const { return m_imageChanged; }
     bool staged() const { return m_staged; }
     QString stagedVersion() const { return m_stagedVersion; }
@@ -114,7 +125,6 @@ public:
     bool lastNoTheme() const { return m_noTheme; }
     bool lastNoReload() const { return m_noReload; }
     QString lastReplayAt() const { return m_lastReplayAt; }
-    QString lastReplayImage() const { return m_lastReplayImage; }
 
     QString headline() const;
     QString detail() const;
@@ -161,9 +171,13 @@ private:
     void startPlan();
     void startDeployments();
     void finishRefresh();
+    void failScan(const QString &message);
+    void clearDeploymentContext();
     void appendLog(const QString &text);
     void readState();
-    void writeState();
+    // Merge-on-write: only the named fields are overlaid on the state file as
+    // it is on disk right now, so another process's newer fields survive.
+    void writeState(const QStringList &fields);
     void readThemeConf();
     void collectBackups();
     QString statePath() const;
@@ -174,12 +188,18 @@ private:
     QString m_payloadDir;
     QString m_home;
     QString m_themeConf;
+    bool m_readOnlyScan = false;
 
     bool m_payloadPresent = false;
     bool m_scanning = false;
+    bool m_scanFailed = false;
+    QString m_scanError;
     QProcess *m_scan = nullptr;
     QProcess *m_replay = nullptr;
-    bool m_deploymentsPending = false;
+    QProcess *m_deployments = nullptr;
+    QByteArray m_scanStdout;
+    QByteArray m_scanStderr;
+    QByteArray m_deploymentOutput;
 
     int m_created = 0;
     int m_backedUp = 0;
@@ -203,6 +223,9 @@ private:
     bool m_noTheme = false;
     bool m_noReload = false;
     QString m_seenImage;
+    // seenImage as read at construction: imageChanged is judged against this
+    // snapshot, so rescans within one process do not lose the notice midway.
+    QString m_seenImageOnOpen;
     QString m_lastReplayAt;
     QString m_lastReplayImage;
 

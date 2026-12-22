@@ -32,6 +32,18 @@ qt_add_executable(hurureplay src/main.cpp)
 target_link_libraries(hurureplay PRIVATE hurureplay_core)
 target_compile_definitions(hurureplay PRIVATE HURUREPLAY_VERSION="${HURUREPLAY_VERSION}")
 
+# `cmake --install` used to be a no-op (the spec hand-installed everything).
+# The QML module is compiled into the binary, so the target plus the desktop
+# files and icon are the whole install.
+include(GNUInstallDirs)
+install(TARGETS hurureplay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES pkgbuild/hurureplay.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+install(FILES pkgbuild/hurureplay.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES pkgbuild/hurureplay-autostart.desktop
+        DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/xdg/autostart)
+
 set(hurureplay_qml_files
   Main.qml
   PayloadRow.qml
